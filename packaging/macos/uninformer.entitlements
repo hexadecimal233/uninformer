@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- This entitlement is restricted and requires Apple approval. The helper
+	     compiles the ES client regardless and reports Denied(entitlement)
+	     until a provisioned build supplies it. -->
+	<key>com.apple.developer.endpoint-security.client</key>
+	<true/>
+	<!-- Optional: only for local debugging of task ports. Restricted. -->
+	<key>com.apple.security.cs.debugger</key>
+	<true/>
+</dict>
+</plist>
