@@ -43,6 +43,16 @@ struct BpfHeader {
     hdrlen: u16,
 }
 
+pub fn probe() -> Result<(), String> {
+    match open_bpf() {
+        Ok(_) => Ok(()),
+        Err(errno) if errno == libc::EACCES || errno == libc::EPERM => {
+            Err("BPF open denied (root required)".to_string())
+        }
+        Err(errno) => Err(format!("no usable /dev/bpf device: errno {errno}")),
+    }
+}
+
 pub fn capture(interface: &str, count: u32, timeout_ms: u32) -> Result<Vec<PacketRecord>, OpError> {
     let file = open_bpf().map_err(|errno| {
         if errno == libc::EACCES || errno == libc::EPERM {
