@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+
+# Editors
+.idea/
+.vscode/*
+!.vscode/settings.json
+
+# Local research clones / scratch checkouts
+/research/
