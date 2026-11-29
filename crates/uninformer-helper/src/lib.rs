@@ -17,7 +17,7 @@ pub const HELPER_LABEL: &str = "com.unixinformer.helper";
 pub const HELPER_PLIST: &str = "com.unixinformer.helper.plist";
 
 pub fn helper_capabilities() -> HelperCapabilities {
-    HelperCapabilities::unavailable()
+    uninformer_ipc::Service::capabilities(&Helper::new())
 }
 
 pub fn run() -> i32 {

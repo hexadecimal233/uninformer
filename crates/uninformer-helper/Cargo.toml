@@ -5,5 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libproc = "0.15.0"
+io-kit-sys = "0.5"
+core-foundation-sys = "0.8"
+libc.workspace = true
 uninformer-ipc.workspace = true
+core-foundation = "0.10.1"
+postcard = { version = "1.2.0", features = ["alloc"] }
 
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-service-management = "0.3"

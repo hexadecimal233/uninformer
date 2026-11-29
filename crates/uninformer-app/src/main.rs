@@ -40,12 +40,36 @@ fn lock_path() -> PathBuf {
 }
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--helper") {
-        use std::io::Write as _;
-        let code = uninformer_helper::run();
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        unsafe { libc::_exit(code) };
+    match std::env::args().nth(1).as_deref() {
+        Some("--helper") | Some("--uninformer-helper") => {
+            use std::io::Write as _;
+            let code = uninformer_helper::run();
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            unsafe { libc::_exit(code) };
+        }
+        Some("--install-helper") => {
+            match uninformer_helper::install_helper() {
+                Ok(status) => println!("helper registration: {status}"),
+                Err(err) => eprintln!("helper registration failed: {err}"),
+            }
+            return Ok(());
+        }
+        Some("--uninstall-helper") => {
+            match uninformer_helper::uninstall_helper() {
+                Ok(status) => println!("helper unregistration: {status}"),
+                Err(err) => eprintln!("helper unregistration failed: {err}"),
+            }
+            return Ok(());
+        }
+        Some("--helper-status") => {
+            match uninformer_helper::status_helper() {
+                Ok(status) => println!("helper status: {status}"),
+                Err(err) => eprintln!("helper status failed: {err}"),
+            }
+            return Ok(());
+        }
+        _ => {}
     }
 
     let Some(_instance) = InstanceGuard::acquire() else {

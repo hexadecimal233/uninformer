@@ -8,6 +8,10 @@ license.workspace = true
 async-channel.workspace = true
 tiny-skia.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+uninformer-model.workspace = true
 tray-icon.workspace = true
 
