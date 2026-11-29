@@ -1,0 +1,11 @@
+[package]
+name = "uninformer-platform-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+uninformer-model.workspace = true
+uninformer-platform.workspace = true
+libc.workspace = true
+

@@ -1,0 +1,11 @@
+[package]
+name = "uninformer-sampler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uninformer-model.workspace = true
+uninformer-platform.workspace = true
+arc-swap.workspace = true
+

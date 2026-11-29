@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uninformer-model",
+    "crates/uninformer-platform",
+    "crates/uninformer-platform-macos",
+    "crates/uninformer-platform-linux",
+    "crates/uninformer-sampler",
+    "crates/uninformer-ui",
+    "crates/uninformer-tray",
+    "crates/uninformer-ipc",
+    "crates/uninformer-helper",
+    "crates/uninformer-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+uninformer-model = { path = "crates/uninformer-model" }
+uninformer-platform = { path = "crates/uninformer-platform" }
+uninformer-platform-macos = { path = "crates/uninformer-platform-macos" }
+uninformer-platform-linux = { path = "crates/uninformer-platform-linux" }
+uninformer-sampler = { path = "crates/uninformer-sampler" }
+uninformer-ui = { path = "crates/uninformer-ui" }
+uninformer-tray = { path = "crates/uninformer-tray" }
+uninformer-ipc = { path = "crates/uninformer-ipc" }
+uninformer-helper = { path = "crates/uninformer-helper" }
+gpui-kit = { version = "0.11.0", features = ["inspector"] }
+tray-icon = { version = "0.27.0", default-features = false }
+tiny-skia = "0.12"
+arc-swap = "1.9"
+async-channel = "2.5"
+libc = "0.2"
+core-foundation-sys = "0.8"
+anyhow = "1"

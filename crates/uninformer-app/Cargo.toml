@@ -1,0 +1,25 @@
+[package]
+name = "uninformer-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uninformer"
+path = "src/main.rs"
+
+[dependencies]
+uninformer-ui.workspace = true
+uninformer-helper.workspace = true
+uninformer-sampler.workspace = true
+uninformer-platform.workspace = true
+uninformer-platform-macos.workspace = true
+libc.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+uninformer-platform-macos.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+uninformer-platform-linux.workspace = true
+

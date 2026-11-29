@@ -1,0 +1,70 @@
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+use uninformer_platform::Platform;
+use uninformer_sampler::start;
+
+struct InstanceGuard {
+    _file: File,
+}
+
+impl InstanceGuard {
+    fn acquire() -> Option<Self> {
+        let path = lock_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .ok()?;
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+        let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            Some(Self { _file: file })
+        } else {
+            None
+        }
+    }
+}
+
+fn lock_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join("Library/Application Support/io.uninformer/instance.lock")
+}
+
+fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--helper") {
+        use std::io::Write as _;
+        let code = uninformer_helper::run();
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        unsafe { libc::_exit(code) };
+    }
+
+    let Some(_instance) = InstanceGuard::acquire() else {
+        eprintln!("uninformer: another instance is already running");
+        return Ok(());
+    };
+
+    #[cfg(target_os = "macos")]
+    let platform: Box<dyn Platform> = Box::new(uninformer_platform_macos::MacPlatform::new());
+    #[cfg(target_os = "linux")]
+    let platform: Box<dyn Platform> = Box::new(uninformer_platform_linux::LinuxPlatform::new());
+
+    let sampler = start(platform);
+    // The landing surface is the process list. Wait briefly for the first
+    // process snapshot so the table is born with real rows rather than an
+    // empty placeholder that later has to be replaced.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while sampler.stores.processes.load().generation == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    uninformer_ui::run(sampler)
+}

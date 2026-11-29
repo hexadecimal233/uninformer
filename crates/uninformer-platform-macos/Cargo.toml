@@ -1,0 +1,12 @@
+[package]
+name = "uninformer-platform-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uninformer-model.workspace = true
+uninformer-platform.workspace = true
+libc.workspace = true
+core-foundation-sys.workspace = true
+

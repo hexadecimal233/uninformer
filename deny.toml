@@ -1,0 +1,7 @@
+[bans]
+multiple-versions = "warn"
+deny = [
+  { name = "libloading" },
+  { name = "dlopen2" },
+  { name = "shared_library" },
+]

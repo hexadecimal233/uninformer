@@ -1,0 +1,17 @@
+disallowed-types = [
+  "std::process::Command",
+  "std::process::Child",
+  "std::process::ChildStdin",
+  "std::process::ChildStdout",
+  "std::process::ChildStderr",
+  "std::process::Stdio",
+  "std::process::ExitStatus",
+]
+disallowed-methods = [
+  "std::process::Command::new",
+  "std::process::Command::spawn",
+  "std::process::Command::output",
+  "std::process::Command::status",
+  "std::process::exit",
+  "std::process::abort",
+]
