@@ -25,3 +25,6 @@ pub fn run(helper: Arc<Helper>) -> Result<(), String> {
         Err("unsupported platform".to_string())
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod linux_install;

@@ -20,7 +20,10 @@ impl AuditLog {
             .ok()
             .map(Mutex::new);
         if file.is_none() {
-            eprintln!("uninformer-helper: audit log {} unavailable; using stderr", path.display());
+            eprintln!(
+                "uninformer-helper: audit log {} unavailable; using stderr",
+                path.display()
+            );
         }
         Self { file }
     }

@@ -6,6 +6,11 @@
 
 mod audit;
 mod ops;
+#[cfg(target_os = "macos")]
+#[path = "service_macos.rs"]
+mod service;
+#[cfg(target_os = "linux")]
+#[path = "service_linux.rs"]
 mod service;
 mod transport;
 
@@ -23,11 +28,15 @@ pub fn helper_capabilities() -> HelperCapabilities {
 pub fn run() -> i32 {
     let helper = std::sync::Arc::new(Helper::new());
     let uid = unsafe { libc::geteuid() };
-    helper.audit().log(uid, Some(std::process::id()), "helper starting");
+    helper
+        .audit()
+        .log(uid, Some(std::process::id()), "helper starting");
     if uid != 0 {
-        helper
-            .audit()
-            .log(uid, Some(std::process::id()), "warning: not running as root");
+        helper.audit().log(
+            uid,
+            Some(std::process::id()),
+            "warning: not running as root",
+        );
     }
 
     let result = transport::run(helper);
@@ -41,19 +50,22 @@ pub fn run() -> i32 {
 #[cfg(target_os = "macos")]
 pub use transport::smappservice::{install_helper, status_helper, uninstall_helper};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub use transport::linux_install::{install_helper, status_helper, uninstall_helper};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn install_helper() -> Result<String, String> {
-    Err("SMAppService is macOS-only".to_string())
+    Err("no helper installer for this platform".to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn uninstall_helper() -> Result<String, String> {
-    Err("SMAppService is macOS-only".to_string())
+    Err("no helper installer for this platform".to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn status_helper() -> Result<String, String> {
-    Err("SMAppService is macOS-only".to_string())
+    Err("no helper installer for this platform".to_string())
 }
 
 /// Small, UI-consumable administrative surface around the platform installers.

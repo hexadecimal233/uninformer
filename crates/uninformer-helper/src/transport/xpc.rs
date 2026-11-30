@@ -1,11 +1,11 @@
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use uninformer_ipc::{
-    decode_envelope, ErrorCode, PeerCredentials, Response, ResponseOp,
-    Service, WireFrame, FRAME_REQUEST, PROTOCOL_VERSION,
+    ErrorCode, FRAME_REQUEST, PROTOCOL_VERSION, PeerCredentials, Response, ResponseOp, Service,
+    WireFrame, decode_envelope,
 };
 
 use crate::service::Helper;
@@ -43,7 +43,12 @@ unsafe extern "C" {
         values: *const XpcObject,
         count: usize,
     ) -> XpcObject;
-    fn xpc_dictionary_set_data(dict: XpcObject, key: *const c_char, bytes: *const c_void, len: usize);
+    fn xpc_dictionary_set_data(
+        dict: XpcObject,
+        key: *const c_char,
+        bytes: *const c_void,
+        len: usize,
+    );
     fn xpc_dictionary_get_data(
         dict: XpcObject,
         key: *const c_char,
@@ -122,7 +127,9 @@ fn install_peer(peer: XpcConnection, helper: Arc<Helper>) {
         trusted: true,
     };
     if !audit_token_allowed(&token, uid, pid) {
-        helper.audit().log(uid, u32::try_from(pid).ok(), "peer rejected by audit token");
+        helper
+            .audit()
+            .log(uid, u32::try_from(pid).ok(), "peer rejected by audit token");
         return;
     }
     helper
@@ -158,7 +165,8 @@ fn audit_token_allowed(token: &AuditToken, uid: u32, pid: i32) -> bool {
     // the listener; this fallback keeps a local development build usable.
     let token_pid = token.val[5] as i32;
     let token_uid = token.val[1];
-    (token_pid == pid || token_pid == 0) && (uid == unsafe { libc::geteuid() } || uid == 0 || token_uid == uid)
+    (token_pid == pid || token_pid == 0)
+        && (uid == unsafe { libc::geteuid() } || uid == 0 || token_uid == uid)
 }
 
 fn handle_message(
@@ -177,7 +185,12 @@ fn handle_message(
     let frame: WireFrame = match postcard::from_bytes(bytes) {
         Ok(frame) => frame,
         Err(err) => {
-            send_error(peer, 0, ErrorCode::BadFrame, &format!("frame decode: {err}"));
+            send_error(
+                peer,
+                0,
+                ErrorCode::BadFrame,
+                &format!("frame decode: {err}"),
+            );
             return;
         }
     };
@@ -188,13 +201,23 @@ fn handle_message(
     let envelope = match decode_envelope(&frame.payload) {
         Ok(envelope) => envelope,
         Err(err) => {
-            send_error(peer, 0, ErrorCode::BadFrame, &format!("envelope decode: {err}"));
+            send_error(
+                peer,
+                0,
+                ErrorCode::BadFrame,
+                &format!("envelope decode: {err}"),
+            );
             return;
         }
     };
     let request_id = envelope.request.request_id;
     if envelope.protocol != PROTOCOL_VERSION {
-        send_error(peer, request_id, ErrorCode::UnsupportedVersion, "protocol mismatch");
+        send_error(
+            peer,
+            request_id,
+            ErrorCode::UnsupportedVersion,
+            "protocol mismatch",
+        );
         return;
     }
     if let Err((code, message)) = envelope.request.op.validate() {
@@ -214,7 +237,12 @@ fn handle_message(
                 return;
             }
             None => {
-                send_error(peer, request_id, ErrorCode::UnknownOp, "op not in allowlist");
+                send_error(
+                    peer,
+                    request_id,
+                    ErrorCode::UnknownOp,
+                    "op not in allowlist",
+                );
                 return;
             }
         }

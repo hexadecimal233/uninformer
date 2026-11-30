@@ -1,8 +1,9 @@
 use std::mem::size_of;
 
-use io_kit_sys::{
-    kIOMasterPortDefault, IOConnectCallStructMethod, IOObjectRelease, IOServiceClose,
-    IOServiceGetMatchingService, IOServiceMatching, IOServiceOpen,
+use objc2_core_foundation::{CFDictionary, CFRetained};
+use objc2_io_kit::{
+    IOConnectCallStructMethod, IOServiceClose, IOServiceGetMatchingService, IOServiceMatching,
+    IOServiceOpen, io_object_t, kIOMainPortDefault,
 };
 use uninformer_ipc::{SmcKeyInfo, SmcValue};
 
@@ -59,9 +60,25 @@ impl Default for SmcParam {
     fn default() -> Self {
         Self {
             key: 0,
-            version: SmcVersion { major: 0, minor: 0, build: 0, reserved: 0, release: 0 },
-            limit: SmcLimitData { version: 0, length: 0, cpu_limit: 0, gpu_limit: 0, mem_limit: 0 },
-            key_info: SmcKeyInfoData { data_size: 0, data_type: 0, data_attributes: 0 },
+            version: SmcVersion {
+                major: 0,
+                minor: 0,
+                build: 0,
+                reserved: 0,
+                release: 0,
+            },
+            limit: SmcLimitData {
+                version: 0,
+                length: 0,
+                cpu_limit: 0,
+                gpu_limit: 0,
+                mem_limit: 0,
+            },
+            key_info: SmcKeyInfoData {
+                data_size: 0,
+                data_type: 0,
+                data_attributes: 0,
+            },
             result: 0,
             status: 0,
             selector: 0,
@@ -77,16 +94,25 @@ pub struct Smc {
 
 impl Smc {
     pub fn open() -> Result<Self, String> {
-        let service = unsafe {
-            IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching(c"AppleSMC".as_ptr()))
-        };
-        if service == 0 {
-            return Err("AppleSMC service not present".to_string());
-        }
+        let matching = matching("AppleSMC");
+        let service = IoObject::new(unsafe {
+            IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        })
+        .ok_or_else(|| "AppleSMC service not present".to_string())?;
         let mut conn = 0u32;
-        let kr = unsafe { IOServiceOpen(service, #[allow(deprecated)] libc::mach_task_self(), 0, &mut conn) };
-        unsafe { IOObjectRelease(service) };
+        let kr = unsafe {
+            IOServiceOpen(
+                service.get(),
+                #[allow(deprecated)]
+                libc::mach_task_self(),
+                0,
+                &mut conn,
+            )
+        };
         if kr != 0 || conn == 0 {
+            if conn != 0 {
+                IOServiceClose(conn);
+            }
             return Err(format!("IOServiceOpen(AppleSMC) failed kr=0x{kr:x}"));
         }
         Ok(Self { conn })
@@ -201,7 +227,33 @@ impl Smc {
 
 impl Drop for Smc {
     fn drop(&mut self) {
-        unsafe { IOServiceClose(self.conn) };
+        IOServiceClose(self.conn);
+    }
+}
+
+fn matching(class: &str) -> Option<CFRetained<CFDictionary>> {
+    let name = std::ffi::CString::new(class).ok()?;
+    let matching = unsafe { IOServiceMatching(name.as_ptr()) }?;
+    // SAFETY: IOServiceGetMatchingService consumes a CFDictionary; the
+    // mutable dictionary returned by IOServiceMatching is toll-free bridged.
+    Some(unsafe { CFRetained::cast_unchecked(matching) })
+}
+
+struct IoObject(io_object_t);
+
+impl IoObject {
+    fn new(handle: io_object_t) -> Option<Self> {
+        (handle != 0).then_some(Self(handle))
+    }
+
+    fn get(&self) -> io_object_t {
+        self.0
+    }
+}
+
+impl Drop for IoObject {
+    fn drop(&mut self) {
+        objc2_io_kit::IOObjectRelease(self.0);
     }
 }
 
@@ -223,4 +275,3 @@ pub fn probe() -> Result<(), String> {
     let _ = smc.read("#KEY")?;
     Ok(())
 }
-

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Uninformer
+GenericName=System Monitor
+Comment=System Informer for Unix
+Exec=uninformer
+Icon=uninformer
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=system;monitor;process;performance;

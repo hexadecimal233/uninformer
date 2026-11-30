@@ -2,13 +2,13 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use uninformer_ipc::{
-    CapabilityState, ErrorCode, EsAction, HelperCapabilities, OpCapability,
-    PrivilegedOp, Request, RequestOp, ResponseOp, SourceState, PROTOCOL_VERSION,
+    CapabilityState, ErrorCode, EsAction, HelperCapabilities, OpCapability, PROTOCOL_VERSION,
+    PrivilegedOp, Request, RequestOp, ResponseOp, SourceState,
 };
 
 use crate::audit::AuditLog;
 use crate::ops::endpoint::EndpointSecurity;
-use crate::ops::{bpf, ioreport, launchd, smart, smc, task, OpError};
+use crate::ops::{OpError, bpf, ioreport, launchd, smart, smc, task};
 
 pub struct Helper {
     audit: AuditLog,
@@ -71,15 +71,29 @@ impl uninformer_ipc::Service for Helper {
             0,
         );
         let mut task_sources = vec![
-            source("mach_task", if root { task_self.clone() } else { Err("root required for other processes".to_string()) }),
+            source(
+                "mach_task",
+                if root {
+                    task_self.clone()
+                } else {
+                    Err("root required for other processes".to_string())
+                },
+            ),
             source("libproc", libproc_self.map(|_| ())),
         ];
-        ops.push(OpCapability::from_sources_primary(PrivilegedOp::TaskPort, std::mem::take(&mut task_sources)));
+        ops.push(OpCapability::from_sources_primary(
+            PrivilegedOp::TaskPort,
+            std::mem::take(&mut task_sources),
+        ));
         ops.push(OpCapability::from_sources_primary(
             PrivilegedOp::ReadTaskMemory,
             vec![source(
                 "mach_vm_read_overwrite",
-                if root { task_self } else { Err("root or debugger entitlement required".to_string()) },
+                if root {
+                    task_self
+                } else {
+                    Err("root or debugger entitlement required".to_string())
+                },
             )],
         ));
 
@@ -89,7 +103,10 @@ impl uninformer_ipc::Service for Helper {
             source("AppleSMC", smc_status.clone()),
             source("IOReport", ioreport_status),
         ];
-        ops.push(OpCapability::from_sources_primary(PrivilegedOp::SmcRead, std::mem::take(&mut smc_sources)));
+        ops.push(OpCapability::from_sources_primary(
+            PrivilegedOp::SmcRead,
+            std::mem::take(&mut smc_sources),
+        ));
         ops.push(OpCapability::from_sources_primary(
             PrivilegedOp::SmcWrite,
             vec![source("AppleSMC", smc_status)],
@@ -98,26 +115,45 @@ impl uninformer_ipc::Service for Helper {
         let mut smart_sources = vec![
             source(
                 "NVMe controller",
-                if smart::nvme_present() { Ok(()) } else { Err("no IONVMeController".to_string()) },
+                if smart::nvme_present() {
+                    Ok(())
+                } else {
+                    Err("no IONVMeController".to_string())
+                },
             ),
             source(
                 "NVMe SMART log page",
-                Err("SMART/Health log page 0x02 is not exposed by the public IOKit interface".to_string()),
+                Err(
+                    "SMART/Health log page 0x02 is not exposed by the public IOKit interface"
+                        .to_string(),
+                ),
             ),
             source(
                 "ATA SAT",
-                if smart::ata_present() { Ok(()) } else { Err("no IOSCSITaskDevice".to_string()) },
+                if smart::ata_present() {
+                    Ok(())
+                } else {
+                    Err("no IOSCSITaskDevice".to_string())
+                },
             ),
         ];
-        ops.push(OpCapability::from_sources_primary(PrivilegedOp::SmartRead, std::mem::take(&mut smart_sources)));
+        ops.push(OpCapability::from_sources_primary(
+            PrivilegedOp::SmartRead,
+            std::mem::take(&mut smart_sources),
+        ));
 
         let launchd_status = launchd::list_jobs().map(|_| ());
-        let plist_status = std::fs::read_dir("/Library/LaunchDaemons").map(|_| ()).map_err(|err| err.to_string());
+        let plist_status = std::fs::read_dir("/Library/LaunchDaemons")
+            .map(|_| ())
+            .map_err(|err| err.to_string());
         ops.push(OpCapability::from_sources_primary(
             PrivilegedOp::LaunchdSystem,
             vec![
                 source("launch_msg", launchd_status),
-                source("private launchd XPC", Err("private XPC protocol is not exposed by this build".to_string())),
+                source(
+                    "private launchd XPC",
+                    Err("private XPC protocol is not exposed by this build".to_string()),
+                ),
                 source("plist roots", plist_status),
             ],
         ));
@@ -146,7 +182,9 @@ impl uninformer_ipc::Service for Helper {
             notes.push("helper is not running as root; privileged sources are denied".to_string());
         }
         if !entitled {
-            notes.push("EndpointSecurity entitlement is absent; ES will report NotEntitled".to_string());
+            notes.push(
+                "EndpointSecurity entitlement is absent; ES will report NotEntitled".to_string(),
+            );
         }
         notes.push("Capabilities are per-op and per-source; fallbacks remain visible".to_string());
 
@@ -174,7 +212,9 @@ impl uninformer_ipc::Service for Helper {
                 };
             }
             RequestOp::CapabilityProbe => {
-                return ResponseOp::CapabilityProbe { capabilities: self.capabilities() };
+                return ResponseOp::CapabilityProbe {
+                    capabilities: self.capabilities(),
+                };
             }
             RequestOp::TaskPort { pid, start_time } => task::task_info(pid, start_time)
                 .map(ResponseOp::TaskInfo)
@@ -182,17 +222,20 @@ impl uninformer_ipc::Service for Helper {
             RequestOp::TaskThreads { pid, start_time } => task::task_threads(pid, start_time)
                 .map(ResponseOp::Threads)
                 .map_err(OpError::from_string),
-            RequestOp::ReadTaskMemory { pid, start_time, address, length } => {
-                task::read_memory(pid, start_time, address, length)
-                    .map(ResponseOp::Memory)
-                    .map_err(OpError::from_string)
-            }
-            RequestOp::SmcRead { key } => self
-                .with_smc(|smc| smc.read(&key))
-                .map(ResponseOp::Smc),
+            RequestOp::ReadTaskMemory {
+                pid,
+                start_time,
+                address,
+                length,
+            } => task::read_memory(pid, start_time, address, length)
+                .map(ResponseOp::Memory)
+                .map_err(OpError::from_string),
+            RequestOp::SmcRead { key } => self.with_smc(|smc| smc.read(&key)).map(ResponseOp::Smc),
             RequestOp::SmcWrite { key, data } => {
                 if !(key.starts_with('F') || key.starts_with("FS!")) {
-                    Err(OpError::denied("SMC writes are restricted to fan-control keys"))
+                    Err(OpError::denied(
+                        "SMC writes are restricted to fan-control keys",
+                    ))
                 } else {
                     self.with_smc(|smc| smc.write(&key, &data))
                         .map(|_| ResponseOp::SmcWritten { key })
@@ -214,7 +257,11 @@ impl uninformer_ipc::Service for Helper {
                 .map(ResponseOp::LaunchdJobs)
                 .map_err(OpError::from_string),
             RequestOp::LaunchdAction { action, label } => launchd::action(action, &label)
-                .map(|_| ResponseOp::LaunchdAction { action, label, status: 0 })
+                .map(|_| ResponseOp::LaunchdAction {
+                    action,
+                    label,
+                    status: 0,
+                })
                 .map_err(OpError::from_string),
             RequestOp::LaunchdProperties { label } => launchd::list_jobs()
                 .and_then(|jobs| {
@@ -228,32 +275,55 @@ impl uninformer_ipc::Service for Helper {
                         value: job.label.clone(),
                     }];
                     if let Some(pid) = job.pid {
-                        properties.push(uninformer_ipc::KeyValue { key: "PID".to_string(), value: pid.to_string() });
+                        properties.push(uninformer_ipc::KeyValue {
+                            key: "PID".to_string(),
+                            value: pid.to_string(),
+                        });
                     }
                     if let Some(status) = job.status {
-                        properties.push(uninformer_ipc::KeyValue { key: "LastExitStatus".to_string(), value: status.to_string() });
+                        properties.push(uninformer_ipc::KeyValue {
+                            key: "LastExitStatus".to_string(),
+                            value: status.to_string(),
+                        });
                     }
                     if let Some(path) = job.path {
-                        properties.push(uninformer_ipc::KeyValue { key: "Program".to_string(), value: path });
+                        properties.push(uninformer_ipc::KeyValue {
+                            key: "Program".to_string(),
+                            value: path,
+                        });
                     }
                     ResponseOp::LaunchdProperties(properties)
                 })
                 .map_err(OpError::from_string),
-            RequestOp::LaunchdInstallPlist { label, plist } => launchd::install_plist(&label, &plist)
-                .map(|path| ResponseOp::LaunchdPlist { path: path.display().to_string() })
-                .map_err(OpError::from_string),
+            RequestOp::LaunchdInstallPlist { label, plist } => {
+                launchd::install_plist(&label, &plist)
+                    .map(|path| ResponseOp::LaunchdPlist {
+                        path: path.display().to_string(),
+                    })
+                    .map_err(OpError::from_string)
+            }
             RequestOp::LaunchdRemovePlist { label } => launchd::remove_plist(&label)
-                .map(|path| ResponseOp::LaunchdPlist { path: path.display().to_string() })
+                .map(|path| ResponseOp::LaunchdPlist {
+                    path: path.display().to_string(),
+                })
                 .map_err(OpError::from_string),
             RequestOp::EndpointSecurity { action, events } => match action {
-                EsAction::Start => self.endpoint.start(events).map(ResponseOp::Endpoint).map_err(|err| err),
+                EsAction::Start => self
+                    .endpoint
+                    .start(events)
+                    .map(ResponseOp::Endpoint)
+                    .map_err(|err| err),
                 EsAction::Stop => Ok(ResponseOp::Endpoint(self.endpoint.stop())),
                 EsAction::Poll => Ok(self.drain_endpoint()),
             },
-            RequestOp::PacketCapture { interface, count, timeout_ms } => {
-                bpf::capture(&interface, count, timeout_ms)
-                    .map(|records| ResponseOp::Packets { records, truncated: false })
-            }
+            RequestOp::PacketCapture {
+                interface,
+                count,
+                timeout_ms,
+            } => bpf::capture(&interface, count, timeout_ms).map(|records| ResponseOp::Packets {
+                records,
+                truncated: false,
+            }),
             RequestOp::Unknown { op_id, payload } => Err(OpError::new(
                 ErrorCode::UnknownOp,
                 format!("unknown op id {op_id}, payload {} bytes", payload.len()),
@@ -301,9 +371,13 @@ fn source(name: &str, result: Result<(), String>) -> SourceState {
                 || reason.contains("entitlement")
                 || reason.contains("not running as root")
             {
-                CapabilityState::Denied { reason: reason.clone() }
+                CapabilityState::Denied {
+                    reason: reason.clone(),
+                }
             } else {
-                CapabilityState::Unsupported { reason: reason.clone() }
+                CapabilityState::Unsupported {
+                    reason: reason.clone(),
+                }
             };
             SourceState {
                 source: name.to_string(),
@@ -329,7 +403,11 @@ mod tests {
             .iter()
             .find(|op| op.op == PrivilegedOp::TaskPort)
             .expect("task port capability");
-        assert!(task.sources.iter().any(|source| source.source == "mach_task"));
+        assert!(
+            task.sources
+                .iter()
+                .any(|source| source.source == "mach_task")
+        );
         assert!(task.sources.iter().any(|source| source.source == "libproc"));
         let smc = caps
             .ops
@@ -369,8 +447,8 @@ mod ipc_tests {
     use std::sync::Arc;
 
     use uninformer_ipc::{
-        memory_pair, serve_connection, FramedClient, HelperClient, PeerCredentials, RequestOp,
-        ResponseOp,
+        FramedClient, HelperClient, PeerCredentials, RequestOp, ResponseOp, memory_pair,
+        serve_connection,
     };
 
     use super::Helper;
@@ -392,14 +470,20 @@ mod ipc_tests {
         let mut client = FramedClient::new(client_stream);
         let caps = client.handshake().expect("handshake");
         assert_eq!(caps.protocol, uninformer_ipc::PROTOCOL_VERSION);
-        assert!(caps.ops.iter().any(|op| op.op == uninformer_ipc::PrivilegedOp::TaskPort));
+        assert!(
+            caps.ops
+                .iter()
+                .any(|op| op.op == uninformer_ipc::PrivilegedOp::TaskPort)
+        );
         match client.call(RequestOp::CapabilityProbe).expect("probe") {
             ResponseOp::CapabilityProbe { capabilities } => {
                 assert!(!capabilities.ops.is_empty());
-                assert!(capabilities
-                    .ops
-                    .iter()
-                    .any(|op| op.sources.iter().any(|source| source.source == "libproc")));
+                assert!(
+                    capabilities
+                        .ops
+                        .iter()
+                        .any(|op| op.sources.iter().any(|source| source.source == "libproc"))
+                );
             }
             other => panic!("unexpected {other:?}"),
         }

@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
-use uninformer_ipc::{EsEvent, EndpointStatus, ErrorCode};
+use uninformer_ipc::{EndpointStatus, ErrorCode, EsEvent};
 
 use super::OpError;
 
@@ -138,12 +138,14 @@ impl EndpointSecurity {
             }
             3 => {
                 state.status = "Denied".to_string();
-                state.detail = "EndpointSecurity entitlement missing (ERR_NOT_ENTITLED)".to_string();
+                state.detail =
+                    "EndpointSecurity entitlement missing (ERR_NOT_ENTITLED)".to_string();
                 return Err(OpError::new(ErrorCode::NotEntitled, state.detail.clone()));
             }
             4 => {
                 state.status = "Denied".to_string();
-                state.detail = "Full Disk Access/TCC approval missing (ERR_NOT_PERMITTED)".to_string();
+                state.detail =
+                    "Full Disk Access/TCC approval missing (ERR_NOT_PERMITTED)".to_string();
                 return Err(OpError::new(ErrorCode::Denied, state.detail.clone()));
             }
             5 => {
@@ -214,40 +216,32 @@ impl EndpointSecurity {
 
 #[cfg(target_os = "macos")]
 fn entitlement_value(name: &str) -> Option<bool> {
-    use core_foundation::base::{CFType, TCFType};
-    use core_foundation::boolean::CFBoolean;
-    use core_foundation::string::CFString;
-    use core_foundation_sys::base::CFTypeRef;
-    use core_foundation_sys::string::CFStringRef;
+    use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType};
+    use std::ptr::NonNull;
 
-    type SecTaskRef = *mut c_void;
+    type SecTaskRef = *mut CFType;
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
         fn SecTaskCreateFromSelf(allocator: *const c_void) -> SecTaskRef;
         fn SecTaskCopyValueForEntitlement(
             task: SecTaskRef,
-            entitlement: CFStringRef,
-            error: *mut CFTypeRef,
-        ) -> CFTypeRef;
+            entitlement: *const CFString,
+            error: *mut *mut CFType,
+        ) -> *mut CFType;
     }
     let task = unsafe { SecTaskCreateFromSelf(std::ptr::null()) };
-    if task.is_null() {
-        return None;
-    }
-    let key = CFString::new(name);
+    let task = unsafe { CFRetained::<CFType>::from_raw(NonNull::new(task)?) };
+    let key = CFString::from_str(name);
     let value = unsafe {
-        SecTaskCopyValueForEntitlement(task, key.as_concrete_TypeRef(), std::ptr::null_mut())
+        SecTaskCopyValueForEntitlement(
+            CFRetained::as_ptr(&task).as_ptr(),
+            CFRetained::as_ptr(&key).as_ptr(),
+            std::ptr::null_mut(),
+        )
     };
-    unsafe { core_foundation_sys::base::CFRelease(task as CFTypeRef) };
-    if value.is_null() {
-        return None;
-    }
-    let value = unsafe { CFType::wrap_under_create_rule(value) };
-    value
-        .downcast::<CFBoolean>()
-        .map(bool::from)
+    let value = unsafe { CFRetained::<CFType>::from_raw(NonNull::new(value)?) };
+    value.downcast::<CFBoolean>().ok().map(|value| value.as_bool())
 }
-
 #[cfg(test)]
 mod tests {
     #[test]

@@ -1,7 +1,7 @@
-use core_foundation_sys::base::CFTypeRef;
-use core_foundation::base::TCFType;
-use io_kit_sys::{
-    kIOMasterPortDefault, IOObjectRelease, IOServiceGetMatchingService, IOServiceMatching,
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
+use objc2_io_kit::{
+    IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceGetMatchingService,
+    IOServiceGetMatchingServices, IOServiceMatching, io_object_t, kIOMainPortDefault,
 };
 use uninformer_ipc::SmartInfo;
 
@@ -39,15 +39,16 @@ pub fn read(device: &str) -> Result<SmartInfo, String> {
     }
 
     let service = unsafe {
-        IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching(c"IONVMeController".as_ptr()))
+        IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            matching("IONVMeController"),
+        )
     };
-    if service == 0 {
-        return Err("IONVMeController disappeared during SMART read".to_string());
-    }
-    let model = property_string(service, "Model Number");
-    let serial = property_string(service, "Serial Number");
-    let firmware = property_string(service, "Firmware Revision");
-    unsafe { IOObjectRelease(service) };
+    let service = IoObject::new(service)
+        .ok_or_else(|| "IONVMeController disappeared during SMART read".to_string())?;
+    let model = property_string(service.get(), "Model Number");
+    let serial = property_string(service.get(), "Serial Number");
+    let firmware = property_string(service.get(), "Firmware Revision");
 
     // The public SDK has no IONVMeSMARTInterface header; the driver's
     // SMART/Health log is not exposed as a generic IORegistry property on all
@@ -68,48 +69,61 @@ pub fn read(device: &str) -> Result<SmartInfo, String> {
     })
 }
 
+fn matching(class: &str) -> Option<CFRetained<CFDictionary>> {
+    let name = std::ffi::CString::new(class).ok()?;
+    let matching = unsafe { IOServiceMatching(name.as_ptr()) }?;
+    // SAFETY: IOServiceGetMatchingServices consumes a CFDictionary; the
+    // mutable dictionary returned by IOServiceMatching is toll-free bridged.
+    Some(unsafe { CFRetained::cast_unchecked(matching) })
+}
+
 fn service_count(class: &str) -> usize {
-    let name = match std::ffi::CString::new(class) {
-        Ok(name) => name,
-        Err(_) => return 0,
-    };
     let mut iterator = 0u32;
-    let matching = unsafe { IOServiceMatching(name.as_ptr()) };
-    if matching.is_null() {
-        return 0;
-    }
-    let kr = unsafe { io_kit_sys::IOServiceGetMatchingServices(kIOMasterPortDefault, matching, &mut iterator) };
+    let kr = unsafe {
+        IOServiceGetMatchingServices(kIOMainPortDefault, matching(class), &mut iterator)
+    };
     if kr != 0 {
         return 0;
     }
+    let iterator = match IoObject::new(iterator) {
+        Some(iterator) => iterator,
+        None => return 0,
+    };
     let mut count = 0;
     loop {
-        let service = unsafe { io_kit_sys::IOIteratorNext(iterator) };
-        if service == 0 {
+        let service = IOIteratorNext(iterator.get());
+        let Some(service) = IoObject::new(service) else {
             break;
-        }
+        };
         count += 1;
-        unsafe { IOObjectRelease(service) };
+        drop(service);
     }
-    unsafe { IOObjectRelease(iterator) };
     count
 }
 
-fn property_string(service: u32, key: &str) -> Option<String> {
-    let key = core_foundation::string::CFString::new(key);
+fn property_string(service: io_object_t, key: &str) -> Option<String> {
+    let key = CFString::from_str(key);
     let value = unsafe {
-        io_kit_sys::IORegistryEntryCreateCFProperty(
-            service,
-            key.as_concrete_TypeRef(),
-            std::ptr::null(),
-            0,
-        )
-    } as CFTypeRef;
-    if value.is_null() {
-        return None;
+        IORegistryEntryCreateCFProperty(service, Some(&key), None, 0)
+    }?;
+    value.downcast::<CFString>().ok().map(|value| value.to_string())
+}
+
+/// Owns an IOKit object handle (a Mach port), releasing it on drop.
+struct IoObject(io_object_t);
+
+impl IoObject {
+    fn new(handle: io_object_t) -> Option<Self> {
+        (handle != 0).then_some(Self(handle))
     }
-    let value = unsafe { core_foundation::base::CFType::wrap_under_create_rule(value) };
-    value
-        .downcast::<core_foundation::string::CFString>()
-        .map(|value| value.to_string())
+
+    fn get(&self) -> io_object_t {
+        self.0
+    }
+}
+
+impl Drop for IoObject {
+    fn drop(&mut self) {
+        IOObjectRelease(self.0);
+    }
 }

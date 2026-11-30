@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Uninformer</vendor>
+  <vendor_url>https://github.com/uninformer/uninformer</vendor_url>
+
+  <action id="org.uninformer.helper.install">
+    <description>Install the Uninformer privileged helper</description>
+    <message>Authentication is required to install the Uninformer system service.</message>
+    <icon_name>utilities-system-monitor</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/uninformer</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--install-helper</annotate>
+  </action>
+
+  <action id="org.uninformer.helper.uninstall">
+    <description>Remove the Uninformer privileged helper</description>
+    <message>Authentication is required to remove the Uninformer system service.</message>
+    <icon_name>utilities-system-monitor</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/uninformer</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--uninstall-helper</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,14 @@
+[Unit]
+Description=Uninformer privileged helper socket
+Documentation=https://github.com/uninformer/uninformer
+
+[Socket]
+ListenStream=/run/uninformer/helper.sock
+DirectoryMode=0755
+SocketMode=0660
+SocketUser=root
+SocketGroup=uninformer
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

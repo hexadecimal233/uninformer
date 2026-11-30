@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 
 use uninformer_ipc::{LaunchdAction, LaunchdJob};
@@ -62,9 +62,12 @@ extern "C" fn collect_job(value: LaunchData, key: *const c_char, context: *mut c
         return;
     }
     let jobs = unsafe { &mut *(context as *mut Vec<LaunchdJob>) };
-    let label = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+    let label = unsafe { CStr::from_ptr(key) }
+        .to_string_lossy()
+        .into_owned();
     let pid = lookup_integer(value, c"PID").and_then(|value| u32::try_from(value).ok());
-    let status = lookup_integer(value, c"LastExitStatus").and_then(|value| i32::try_from(value).ok());
+    let status =
+        lookup_integer(value, c"LastExitStatus").and_then(|value| i32::try_from(value).ok());
     let path = lookup_string(value, c"Program");
     jobs.push(LaunchdJob {
         label,
@@ -94,7 +97,11 @@ fn lookup_string(dict: LaunchData, key: &CStr) -> Option<String> {
     if ptr.is_null() {
         None
     } else {
-        Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 

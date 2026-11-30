@@ -1,0 +1,26 @@
+[Unit]
+Description=Uninformer privileged helper
+Documentation=https://github.com/uninformer/uninformer
+After=dbus.socket uninformer-helper.socket
+Requires=dbus.socket uninformer-helper.socket
+
+[Service]
+Type=simple
+# Started by uninformer-helper.socket so the listener is inherited via LISTEN_FDS.
+RefuseManualStart=yes
+ExecStart=/usr/bin/uninformer --helper
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=uninformer
+RuntimeDirectoryMode=0755
+StateDirectory=uninformer
+StateDirectoryMode=0750
+# The helper needs CAP_SYS_PTRACE (process_vm_readv), CAP_SYS_RAWIO
+# (SG_IO/NVMe SMART) and CAP_NET_RAW (AF_PACKET); it does not drop them.
+AmbientCapabilities=CAP_SYS_PTRACE CAP_SYS_RAWIO CAP_NET_RAW
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_SYS_RAWIO CAP_NET_RAW CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=full
+

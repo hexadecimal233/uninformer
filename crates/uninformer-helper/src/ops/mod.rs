@@ -1,10 +1,22 @@
+#[cfg(target_os = "macos")]
 pub mod bpf;
+#[cfg(target_os = "macos")]
 pub mod endpoint;
-pub mod launchd;
+#[cfg(target_os = "macos")]
 pub mod ioreport;
+#[cfg(target_os = "macos")]
+pub mod launchd;
+#[cfg(target_os = "macos")]
 pub mod smart;
+#[cfg(target_os = "macos")]
 pub mod smc;
+#[cfg(target_os = "macos")]
 pub mod task;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[allow(dead_code)]
+pub mod linux_commands;
 
 use uninformer_ipc::ErrorCode;
 
@@ -34,8 +46,13 @@ impl OpError {
         Self::new(ErrorCode::Internal, message)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn from_string(message: String) -> Self {
-        if message.contains("NotPrivileged") || message.contains("root") {
+        if message.contains("NotPrivileged")
+            || message.contains("root")
+            || message.contains("Yama")
+            || message.contains("ptrace")
+        {
             Self::denied(message)
         } else if message.contains("not present")
             || message.contains("unsupported")

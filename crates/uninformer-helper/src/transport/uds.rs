@@ -1,32 +1,42 @@
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use uninformer_ipc::{serve_connection, PeerCredentials};
+use uninformer_ipc::{PeerCredentials, serve_connection};
 
 use crate::service::Helper;
 
 pub fn run(helper: Arc<Helper>) -> Result<(), String> {
     let path = socket_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
-    }
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("remove stale {}: {err}", path.display())),
-    }
-    let listener = UnixListener::bind(&path).map_err(|err| format!("bind {}: {err}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
-        .map_err(|err| format!("chmod {}: {err}", path.display()))?;
-    helper.audit().log(unsafe { libc::geteuid() }, None, &format!("UDS listener {}", path.display()));
+    let listener = match activation_listener()? {
+        Some(listener) => {
+            helper.audit().log(
+                unsafe { libc::geteuid() },
+                None,
+                &format!("systemd socket activation on {}", path.display()),
+            );
+            listener
+        }
+        None => {
+            let listener = bind_listener(&path)?;
+            helper.audit().log(
+                unsafe { libc::geteuid() },
+                None,
+                &format!("UDS listener {}", path.display()),
+            );
+            listener
+        }
+    };
 
     for connection in listener.incoming() {
         let stream = match connection {
             Ok(stream) => stream,
             Err(err) => {
-                helper.audit().log(0, None, &format!("accept failed: {err}"));
+                helper
+                    .audit()
+                    .log(0, None, &format!("accept failed: {err}"));
                 continue;
             }
         };
@@ -40,6 +50,51 @@ pub fn run(helper: Arc<Helper>) -> Result<(), String> {
     Ok(())
 }
 
+fn activation_listener() -> Result<Option<UnixListener>, String> {
+    let Some(pid) = std::env::var_os("LISTEN_PID") else {
+        return Ok(None);
+    };
+    let Some(fds) = std::env::var_os("LISTEN_FDS") else {
+        return Ok(None);
+    };
+    let pid: u32 = pid
+        .to_string_lossy()
+        .parse()
+        .map_err(|_| "invalid LISTEN_PID".to_string())?;
+    if pid != std::process::id() {
+        return Ok(None);
+    }
+    let fds: i32 = fds
+        .to_string_lossy()
+        .parse()
+        .map_err(|_| "invalid LISTEN_FDS".to_string())?;
+    if fds == 0 {
+        return Ok(None);
+    }
+    if fds != 1 {
+        return Err(format!("expected one systemd socket, got {fds}"));
+    }
+    // systemd passes the first socket as fd 3 and clears FD_CLOEXEC.
+    Ok(Some(unsafe { UnixListener::from_raw_fd(3) }))
+}
+
+fn bind_listener(path: &PathBuf) -> Result<UnixListener, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("remove stale {}: {err}", path.display())),
+    }
+    let listener =
+        UnixListener::bind(path).map_err(|err| format!("bind {}: {err}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+        .map_err(|err| format!("chmod {}: {err}", path.display()))?;
+    Ok(listener)
+}
+
 fn socket_path() -> PathBuf {
     if unsafe { libc::geteuid() } == 0 {
         return PathBuf::from("/run/uninformer/helper.sock");
@@ -47,7 +102,9 @@ fn socket_path() -> PathBuf {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(runtime).join("uninformer/helper.sock");
     }
-    PathBuf::from(format!("/tmp/uninformer-{}/helper.sock", unsafe { libc::geteuid() }))
+    PathBuf::from(format!("/tmp/uninformer-{}/helper.sock", unsafe {
+        libc::geteuid()
+    }))
 }
 
 fn peer_credentials(stream: &UnixStream) -> PeerCredentials {
@@ -91,5 +148,21 @@ fn peer_exe_allowed(pid: Option<u32>, uid: u32) -> bool {
     let expected = std::env::var_os("UNINFORMER_CLIENT_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/usr/bin/uninformer"));
-    exe == expected || exe.file_name().is_some_and(|name| name == "uninformer")
+    let (Ok(exe), Ok(expected)) = (
+        std::fs::canonicalize(&exe),
+        std::fs::canonicalize(&expected),
+    ) else {
+        return false;
+    };
+    if exe != expected {
+        return false;
+    }
+    // The installed app lives in a root-owned, non-writable location. A
+    // development override is accepted only when the helper itself is not
+    // running as root (the uid check above already handled same-uid peers).
+    let Ok(metadata) = std::fs::metadata(&exe) else {
+        return false;
+    };
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == 0 && metadata.mode() & 0o022 == 0
 }

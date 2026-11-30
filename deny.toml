@@ -1,4 +1,2 @@
 [bans]
 multiple-versions = "warn"
-# No third-party plugin ABI is loaded at runtime. System frameworks and
-# in-process dylib use remain allowed.

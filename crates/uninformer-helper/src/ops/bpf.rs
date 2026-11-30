@@ -64,19 +64,26 @@ pub fn capture(interface: &str, count: u32, timeout_ms: u32) -> Result<Vec<Packe
     let fd = file.as_raw_fd();
 
     let mut buf_len: libc::c_uint = 1 << 20;
-    ioctl(fd, BIOCSBLEN, &mut buf_len).map_err(|errno| OpError::internal(format!("BIOCSBLEN: {errno}")))?;
+    ioctl(fd, BIOCSBLEN, &mut buf_len)
+        .map_err(|errno| OpError::internal(format!("BIOCSBLEN: {errno}")))?;
 
     let mut ifreq: libc::ifreq = unsafe { std::mem::zeroed() };
     let name = interface.as_bytes();
     if name.len() >= libc::IFNAMSIZ {
-        return Err(OpError::new(uninformer_ipc::ErrorCode::InvalidArgument, "interface name too long"));
+        return Err(OpError::new(
+            uninformer_ipc::ErrorCode::InvalidArgument,
+            "interface name too long",
+        ));
     }
     for (slot, byte) in ifreq.ifr_name.iter_mut().zip(name.iter()) {
         *slot = *byte as libc::c_char;
     }
     ioctl(fd, BIOCSETIF, &mut ifreq).map_err(|errno| {
         if errno == libc::ENXIO {
-            OpError::new(uninformer_ipc::ErrorCode::InvalidArgument, format!("interface {interface} not found"))
+            OpError::new(
+                uninformer_ipc::ErrorCode::InvalidArgument,
+                format!("interface {interface} not found"),
+            )
         } else {
             OpError::internal(format!("BIOCSETIF({interface}): errno {errno}"))
         }
@@ -88,16 +95,37 @@ pub fn capture(interface: &str, count: u32, timeout_ms: u32) -> Result<Vec<Packe
 
     // Capture IPv4 Ethernet frames: load ethertype, accept 0x0800, else drop.
     let mut insns = [
-        BpfInsn { code: BPF_LD | BPF_H | BPF_ABS, jt: 0, jf: 0, k: 12 },
-        BpfInsn { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: 0x0800 },
-        BpfInsn { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: 0xffff_ffff },
-        BpfInsn { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: 0 },
+        BpfInsn {
+            code: BPF_LD | BPF_H | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 12,
+        },
+        BpfInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: 0x0800,
+        },
+        BpfInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: 0xffff_ffff,
+        },
+        BpfInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
     ];
     let mut program = BpfProgram {
         len: insns.len() as u32,
         insns: insns.as_mut_ptr(),
     };
-    ioctl(fd, BIOCSETF, &mut program).map_err(|errno| OpError::internal(format!("BIOCSETF: {errno}")))?;
+    ioctl(fd, BIOCSETF, &mut program)
+        .map_err(|errno| OpError::internal(format!("BIOCSETF: {errno}")))?;
 
     let mut records = Vec::new();
     let mut buffer = vec![0u8; buf_len as usize];
@@ -121,9 +149,8 @@ pub fn capture(interface: &str, count: u32, timeout_ms: u32) -> Result<Vec<Packe
         if ready == 0 {
             continue;
         }
-        let read = unsafe {
-            libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len())
-        };
+        let read =
+            unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
         if read < 0 {
             let errno = std::io::Error::last_os_error();
             if errno.kind() == std::io::ErrorKind::WouldBlock {
@@ -143,7 +170,8 @@ pub fn capture(interface: &str, count: u32, timeout_ms: u32) -> Result<Vec<Packe
             let available = read.saturating_sub(offset + header_len).min(caplen);
             let data = buffer[offset + header_len..offset + header_len + available].to_vec();
             records.push(PacketRecord {
-                timestamp_us: (header.tv_sec as i64 * 1_000_000 + header.tv_usec as i64).max(0) as u64,
+                timestamp_us: (header.tv_sec as i64 * 1_000_000 + header.tv_usec as i64).max(0)
+                    as u64,
                 caplen: header.caplen,
                 datalen: header.datalen,
                 data,
@@ -167,7 +195,11 @@ pub fn capture(interface: &str, count: u32, timeout_ms: u32) -> Result<Vec<Packe
 fn open_bpf() -> Result<std::fs::File, i32> {
     for index in 0..16 {
         let path = format!("/dev/bpf{index}");
-        match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
             Ok(file) => return Ok(file),
             Err(err) => {
                 let errno = err.raw_os_error().unwrap_or(libc::ENOENT);
@@ -183,7 +215,9 @@ fn open_bpf() -> Result<std::fs::File, i32> {
 fn ioctl<T>(fd: i32, request: libc::c_ulong, value: &mut T) -> Result<(), i32> {
     let rc = unsafe { libc::ioctl(fd, request, value as *mut T as *mut libc::c_void) };
     if rc == -1 {
-        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
     } else {
         Ok(())
     }
@@ -191,5 +225,6 @@ fn ioctl<T>(fd: i32, request: libc::c_ulong, value: &mut T) -> Result<(), i32> {
 
 #[allow(dead_code)]
 fn interface_name(interface: &str) -> Result<CString, OpError> {
-    CString::new(interface).map_err(|_| OpError::new(uninformer_ipc::ErrorCode::InvalidArgument, "interface"))
+    CString::new(interface)
+        .map_err(|_| OpError::new(uninformer_ipc::ErrorCode::InvalidArgument, "interface"))
 }
