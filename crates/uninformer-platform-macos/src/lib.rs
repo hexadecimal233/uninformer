@@ -4331,16 +4331,25 @@ impl SensorSource for MacSensorSource {
         if let Some(ane) = &ane {
             hardware.push(HardwareNode {
                 name: "Apple Neural Engine".to_string(),
-                detail: FieldState::Value(format!(
-                    "{} cores · {}{}",
-                    ane.cores,
-                    ane.arch,
-                    ane.version
-                        .as_ref()
-                        .map(|version| format!(" · version {version}"))
-                        .unwrap_or_default()
-                )),
-                children: Vec::new(),
+                detail: FieldState::Value(format!("{} cores", ane.cores)),
+                children: vec![
+                    HardwareNode {
+                        name: "Architecture".to_string(),
+                        detail: FieldState::Value(ane.arch.clone()),
+                        children: Vec::new(),
+                    },
+                    HardwareNode {
+                        name: "Version".to_string(),
+                        detail: ane
+                            .version
+                            .clone()
+                            .map(FieldState::Value)
+                            .unwrap_or_else(|| {
+                                FieldState::Unavailable("ANE version is not exposed".to_string())
+                            }),
+                        children: Vec::new(),
+                    },
+                ],
             });
         }
 
@@ -4781,4 +4790,56 @@ mod cpu_math_tests {
         assert_eq!(cpu_percent_from_delta(0, 1.0), 0.0);
     }
 }
+}
+
+#[cfg(test)]
+mod live_monitoring_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires live AppleSMC/IOReport access"]
+    fn live_sensor_source_reports_real_values() {
+        let mut source = MacSensorSource::new();
+        let snapshot = source.sample();
+        assert!(
+            snapshot.sensors.iter().any(|sensor| sensor.category == "temperature"
+                && sensor.key.as_deref().is_some_and(|key| key.starts_with('T'))
+                && sensor.value.value().is_some_and(|value| (5.0..=125.0).contains(value))),
+            "no real temperature sensor: {:?}",
+            snapshot.sensors
+        );
+        let pstr = snapshot
+            .sensors
+            .iter()
+            .find(|sensor| sensor.key.as_deref() == Some("PSTR"))
+            .expect("PSTR sensor row");
+        assert!(pstr.value.value().is_some_and(|value| (0.0..=500.0).contains(value)));
+        assert!(snapshot.sensors.iter().any(|sensor| sensor.category == "frequency"));
+        assert!(snapshot.sources.iter().any(|source| source.id == "smc" && matches!(source.state, SourceState::Available)));
+        assert!(
+            snapshot
+                .sensors
+                .iter()
+                .any(|sensor| sensor.key.as_deref() == Some("GPU Energy"))
+        );
+        assert!(
+            snapshot.raw.iter().any(|row| row.source == "AppleSMC"),
+            "unknown SMC keys should remain in raw diagnostics"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live ANE/IOReport access"]
+    fn live_npu_identity_has_no_fake_utilization() {
+        let mut source = MacNpuSource::new();
+        let snapshot = source.sample();
+        let Some(device) = snapshot.devices.first() else {
+            panic!("no NPU device found; snapshot: {snapshot:?}");
+        };
+        assert_eq!(device.cores, Some(16));
+        assert!(
+            device.utilization_percent.value().is_none(),
+            "ANE utilization must not be invented"
+        );
+    }
 }

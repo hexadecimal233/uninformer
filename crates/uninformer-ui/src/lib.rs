@@ -5034,6 +5034,7 @@ struct ChartPalette {
     io_read: Hsla,
     io_write: Hsla,
     gpu: Hsla,
+    npu: Hsla,
     net_rx: Hsla,
     net_tx: Hsla,
 }
@@ -5051,6 +5052,7 @@ fn chart_palette(dark: bool) -> ChartPalette {
             io_read: chart_color(0xfbbf24),
             io_write: chart_color(0xfb7185),
             gpu: chart_color(0xc084fc),
+            npu: chart_color(0xf97316),
             net_rx: chart_color(0x2dd4bf),
             net_tx: chart_color(0xa78bfa),
         }
@@ -5062,6 +5064,7 @@ fn chart_palette(dark: bool) -> ChartPalette {
             io_read: chart_color(0x9a5b00),
             io_write: chart_color(0xb42318),
             gpu: chart_color(0x6d28d9),
+            npu: chart_color(0xc2410c),
             net_rx: chart_color(0x0f766e),
             net_tx: chart_color(0x6d28d9),
         }
@@ -6125,10 +6128,39 @@ fn field_or_reason<T: ToString>(value: &FieldState<T>) -> String {
     }
 }
 
+fn module_subtitle(item: &StatsItem) -> String {
+    let (value, _) = module_value(item);
+    match module_kind(&item.id) {
+        ModuleKind::Cpu => format!("{value} CPU"),
+        ModuleKind::Memory => format!("{value} used"),
+        ModuleKind::Gpu => format!("{value} utilized"),
+        ModuleKind::Npu => "Neural Engine".to_string(),
+        ModuleKind::Disk => format!("{value} I/O"),
+        ModuleKind::Network => format!("{value} throughput"),
+        ModuleKind::Battery => value,
+        ModuleKind::Power => value,
+        ModuleKind::Thermal => item
+            .subtitle
+            .split(' ')
+            .next()
+            .unwrap_or(&item.subtitle)
+            .to_string(),
+        ModuleKind::Io => format!("{value} I/O"),
+        ModuleKind::Other => value,
+    }
+}
+
 fn format_byte_field(value: &FieldState<u64>) -> String {
     match value {
         FieldState::Value(bytes) => format_bytes(*bytes),
         FieldState::Unavailable(reason) => format!("Unavailable ({reason})"),
+    }
+}
+
+fn format_temp_field(value: &FieldState<f32>) -> String {
+    match value {
+        FieldState::Value(celsius) => format!("{celsius:.1} °C"),
+        FieldState::Unavailable(reason) => format!("Unavailable\u{1}{reason}"),
     }
 }
 
@@ -6479,6 +6511,7 @@ struct MonitorView {
     rail_width: f32,
     one_graph_per_cpu: bool,
     gpu_history: HashMap<String, VecDeque<f32>>,
+    npu_history: HashMap<String, VecDeque<f32>>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
     disk_history: HashMap<String, VecDeque<(f32, f32)>>,
     last_gpu_sample: Option<Instant>,
@@ -6569,6 +6602,7 @@ impl MonitorView {
             rail_width: settings.statistics_rail_width,
             one_graph_per_cpu: settings.one_graph_per_cpu,
             gpu_history: HashMap::new(),
+            npu_history: HashMap::new(),
             network_history: HashMap::new(),
             disk_history: HashMap::new(),
             last_gpu_sample: None,
@@ -6910,7 +6944,7 @@ impl MonitorView {
                                 .when(!selected, |this| this.text_color(theme.muted_foreground))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
-                                .child(short_rail_subtitle(item)),
+                                .child(module_subtitle(item)),
                         ),
                 )
                 .child(spark)
@@ -6964,7 +6998,7 @@ impl MonitorView {
                     .unwrap_or_default();
                 let percent = sample.per_core.get(index).copied().unwrap_or(0.0);
                 cores.push((
-                    format!("CPU {index} · {} · {percent:.1}%", kind.short()),
+                    format!("CPU {index}  {}  {percent:.1}%", kind.label()),
                     kernel,
                     user,
                 ));
@@ -7131,7 +7165,7 @@ impl MonitorView {
                         div()
                             .text_size(px(10.0))
                             .text_color(theme.muted_foreground)
-                            .child(short_rail_subtitle(&active)),
+                            .child(module_subtitle(&active)),
                     ),
             )
             .child(div().flex_1())
@@ -7269,6 +7303,18 @@ fn record_device_history(view: &mut MonitorView) {
             }
         }
     }
+    let npus = view.stores.npus.load_full();
+    if npus.sampled_at.is_some() {
+        for device in &npus.devices {
+            if let Some(value) = device.utilization_percent.value().copied() {
+                let history = view.npu_history.entry(device.name.clone()).or_default();
+                history.push_back(value);
+                while history.len() > 3600 {
+                    history.pop_front();
+                }
+            }
+        }
+    }
     let network = view.stores.network.load_full();
     if network.sampled_at != view.last_network_sample && network.sampled_at.is_some() {
         view.last_network_sample = network.sampled_at;
@@ -7347,14 +7393,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                     format!("Unavailable\u{1}{}", sample.core_kind_source)
                 },
             ),
-            (
-                "Threads / processes".into(),
-                format!(
-                    "{} threads · {} processes",
-                    view.stores.processes.load_full().thread_count(),
-                    view.stores.processes.load_full().process_count()
-                ),
-            ),
+            ("Threads".into(), view.stores.processes.load_full().thread_count().to_string()),
+            ("Processes".into(), view.stores.processes.load_full().process_count().to_string()),
             ("CPU model".into(), sample.cpu_brand.clone()),
             ("Uptime".into(), format_uptime(sample.uptime_secs)),
             ("Context switches".into(), "Unavailable\u{1}No system-wide context-switch sample source".into()),
@@ -7384,7 +7424,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             ("Active / inactive".into(), "Unavailable (not in SystemSample)".into()),
             ("Compressed".into(), "Unavailable (not in SystemSample)".into()),
             ("Memory pressure".into(), "Unavailable (macOS pressure API not sampled)".into()),
-            ("Hardware".into(), format!("{} · {} logical CPUs", sample.cpu_brand, sample.per_core.len())),
+            ("Logical CPUs".into(), sample.per_core.len().to_string()),
         ],
         unavailable: None,
     });
@@ -7411,12 +7451,9 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                 (
                     format!("Volume {}", field_or_reason(&disk.mount)),
                     format!(
-                        "{} · {} / {} · R {} · W {}",
-                        field_or_reason(&disk.filesystem),
+                        "{} of {} used",
                         format_byte_field(&disk.used_bytes),
                         format_byte_field(&disk.total_bytes),
-                        format_rate_field(&disk.read_bps),
-                        format_rate_field(&disk.write_bps),
                     ),
                 )
             })
@@ -7432,10 +7469,10 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             .unwrap_or_default();
         items.push(StatsItem {
             id: format!("gpu:{}", adapter.name),
-            title: format!("GPU · {}", adapter.name),
+            title: "GPU".to_string(),
             subtitle: match adapter.utilization_percent.value() {
                 Some(value) => format!("{value:.1}% utilized"),
-                None => field_or_reason(&adapter.utilization_percent),
+                None => "Utilization unavailable".to_string(),
             },
             series: vec![ChartSeries { name: "GPU".into(), values, color: palette.gpu }],
             percent: true,
@@ -7457,11 +7494,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         items.push(StatsItem {
             id: "npu".to_string(),
             title: "NPU".to_string(),
-            subtitle: format!(
-                "{} · {} cores",
-                npu.name,
-                npu.cores.map(|cores| cores.to_string()).unwrap_or_else(|| "?".into())
-            ),
+            subtitle: npu.name.clone(),
             series: Vec::new(),
             percent: false,
             suffix: "",
@@ -7503,6 +7536,66 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             unavailable: None,
         });
     }
+    let npus = view.stores.npus.load_full();
+    for device in &npus.devices {
+        let utilization = device
+            .utilization_percent
+            .value()
+            .copied()
+            .map(|value| format!("{value:.1}%"))
+            .unwrap_or_else(|| field_or_reason(&device.utilization_percent));
+        let power = device
+            .power_watts
+            .value()
+            .copied()
+            .map(|value| format!("{value:.2} W"))
+            .unwrap_or_else(|| field_or_reason(&device.power_watts));
+        let cores = device
+            .cores
+            .map(|cores| format!("{cores} cores"))
+            .unwrap_or_else(|| "cores unavailable".to_string());
+        let values = view
+            .npu_history
+            .get(&device.name)
+            .map(|history| slice_last(&history.iter().copied().collect::<Vec<_>>(), range))
+            .unwrap_or_default();
+        let mut details = vec![
+            ("Vendor".into(), device.vendor.clone()),
+            ("Cores".into(), cores),
+            ("Architecture".into(), device.arch.clone().unwrap_or_else(|| "Unavailable".to_string())),
+            ("Utilization".into(), utilization.clone()),
+            ("Power".into(), power),
+            ("Memory".into(), format_byte_field(&device.memory_bytes)),
+            ("Temperature".into(), format_temp_field(&device.temperature_c)),
+            ("Driver".into(), field_or_reason(&device.driver)),
+            ("Version".into(), field_or_reason(&device.version)),
+        ];
+        for source in &device.sources {
+            details.push((
+                format!("Source: {}", source.label),
+                format!("{}: {}", source.state.label(), source.detail),
+            ));
+        }
+        items.push(StatsItem {
+            id: format!("npu:{}", device.name),
+            title: format!("NPU: {}", device.name),
+            subtitle: utilization.clone(),
+            series: if values.is_empty() {
+                Vec::new()
+            } else {
+                vec![ChartSeries { name: "NPU".into(), values, color: palette.npu }]
+            },
+            percent: true,
+            suffix: "%",
+            stacked: false,
+            details,
+            unavailable: if device.utilization_percent.value().is_none() {
+                Some(field_or_reason(&device.utilization_percent))
+            } else {
+                None
+            },
+        });
+    }
     let disks = view.stores.disks.load_full();
     let disk_read = history_slice(&history.disk_read, range);
     let disk_write = history_slice(&history.disk_write, range);
@@ -7517,24 +7610,21 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                     disk.device.clone()
                 ),
                 format!(
-                    "{} · {} / {} · R {} · W {}",
-                    field_or_reason(&disk.filesystem),
+                    "{} of {} used",
                     format_byte_field(&disk.used_bytes),
                     format_byte_field(&disk.total_bytes),
-                    format_rate_field(&disk.read_bps),
-                    format_rate_field(&disk.write_bps),
                 ),
             )
         })
         .collect::<Vec<_>>();
     let mut disk_items = disk_details;
     disk_items.push((
-        "Read / write now".into(),
-        format!(
-            "R {} · W {}",
-            format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64),
-            format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64)
-        ),
+        "Read now".into(),
+        format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64),
+    ));
+    disk_items.push((
+        "Write now".into(),
+        format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64),
     ));
     disk_items.push((
         "Volumes".into(),
@@ -7543,12 +7633,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     items.push(StatsItem {
         id: "disk".to_string(),
         title: "Disk".to_string(),
-        subtitle: format!(
-            "R {} · W {} · {} volumes",
-            format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64),
-            format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64),
-            disks.disks.len()
-        ),
+        subtitle: format!("{} volumes", disks.disks.len()),
         series: vec![
             ChartSeries { name: "Read".into(), values: disk_read, color: palette.io_read },
             ChartSeries { name: "Write".into(), values: disk_write, color: palette.io_write },
@@ -7559,6 +7644,18 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         details: disk_items,
         unavailable: None,
     });
+    let npus = view.stores.npus.load_full();
+    if npus.sampled_at.is_some() {
+        for device in &npus.devices {
+            if let Some(value) = device.utilization_percent.value().copied() {
+                let history = view.npu_history.entry(device.name.clone()).or_default();
+                history.push_back(value);
+                while history.len() > 3600 {
+                    history.pop_front();
+                }
+            }
+        }
+    }
     let network = view.stores.network.load_full();
     if network.sampled_at != view.last_network_sample && network.sampled_at.is_some() {
         view.last_network_sample = network.sampled_at;
@@ -7579,29 +7676,26 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             (
                 format!("{}{}", interface.name, if interface.loopback { " (loopback)" } else { "" }),
                 format!(
-                    "{} · ↓ {} · ↑ {}",
+                    "{} · {} down",
                     if interface.up { "up" } else { "down" },
-                    format_rate(interface.rx_bps),
-                    format_rate(interface.tx_bps)
+                    format_rate(interface.rx_bps)
                 ),
             )
         })
         .collect();
     net_details.push((
-        "Aggregate".into(),
-        format!(
-            "↓ {} · ↑ {}",
-            format_rate(history.net_rx.last().copied().unwrap_or(0.0) as f64),
-            format_rate(history.net_tx.last().copied().unwrap_or(0.0) as f64)
-        ),
+        "Receive now".into(),
+        format_rate(history.net_rx.last().copied().unwrap_or(0.0) as f64),
+    ));
+    net_details.push((
+        "Send now".into(),
+        format_rate(history.net_tx.last().copied().unwrap_or(0.0) as f64),
     ));
     items.push(StatsItem {
         id: "network".to_string(),
         title: "Network".to_string(),
         subtitle: format!(
-            "↓ {} · ↑ {} · {} interfaces",
-            format_rate(history.net_rx.last().copied().unwrap_or(0.0) as f64),
-            format_rate(history.net_tx.last().copied().unwrap_or(0.0) as f64),
+            "{} interfaces",
             network.interfaces.iter().filter(|interface| !interface.loopback).count()
         ),
         series: vec![
@@ -7640,7 +7734,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         items.push(StatsItem {
             id: "battery".to_string(),
             title: "Battery".to_string(),
-            subtitle: format!("{percent}% · {}", if sample.battery_charging.unwrap_or(false) { "charging" } else { "discharging" }),
+            subtitle: format!("{percent}%"),
             series: Vec::new(),
             percent: true,
             suffix: "%",
