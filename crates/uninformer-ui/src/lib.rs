@@ -98,8 +98,8 @@ pub fn run(handle: SamplerHandle) -> anyhow::Result<()> {
         let sampler = handle.clone();
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| Shell::new(stores, tick_rx, tray, tray_rx, sampler, window, cx))
-        })
-        .expect("open Uninformer main window");
+        });
+        cx.activate(true);
     });
     Ok(())
 }
@@ -948,6 +948,11 @@ impl Shell {
         }
         match std::env::var("UNINFORMER_DEMO_PANEL").ok().as_deref() {
             Some("columns") => shell.columns_open = true,
+            Some("details") => {
+                if let Some(row) = shell.stores.processes.load().rows.first() {
+                    shell.open_details(row.key, cx);
+                }
+            }
             Some("settings") => {
                 shell.settings_open = true;
                 shell.settings_tab = std::env::var("UNINFORMER_SETTINGS_TAB")
@@ -1225,6 +1230,7 @@ impl Shell {
             .child(
                 Button::new("refresh")
                     .label("Refresh")
+                    .icon(IconName::RefreshCw)
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| this.poll(cx))),
@@ -1283,6 +1289,7 @@ impl Shell {
             .child(
                 Button::new("columns")
                     .label("Columns")
+                    .icon(IconName::Columns3)
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1321,7 +1328,12 @@ impl Shell {
                     .text_color(cx.theme().colors.muted_foreground)
                     .child(self.stores.helper.load_full().state.chip()),
             )
-            .child(Input::new(&self.input).small().w(px(280.0)))
+            .child(
+                Input::new(&self.input)
+                    .small()
+                    .w(px(280.0))
+                    .prefix(Icon::new(IconName::Search).size(px(15.0))),
+            )
             .into_any_element()
     }
 
@@ -3601,10 +3613,39 @@ fn signature_sort(record: &ProcessRecord) -> (bool, String) {
     }
 }
 
+fn ui_action_icon(id: &str) -> IconName {
+    match id {
+        "service-start" => IconName::Play,
+        "service-stop" => IconName::Square,
+        "service-restart" => IconName::RefreshCw,
+        "service-load" => IconName::Download,
+        "service-unload" => IconName::Upload,
+        "kill" | "force-kill" => IconName::X,
+        "suspend" => IconName::Pause,
+        "resume" => IconName::Play,
+        "copy" => IconName::Copy,
+        "open" => IconName::ExternalLink,
+        "reveal" => IconName::FolderOpen,
+        "priority" | "priority-normal" | "priority-high" | "priority-low" => IconName::ArrowUp,
+        "qos" => IconName::Gauge,
+        "inspect" => IconName::Search,
+        "view-tree" => IconName::ListTree,
+        "view-peek" => IconName::PanelBottom,
+        "view-settings" => IconName::Settings,
+        "view-expand" => IconName::ChevronsDown,
+        "view-collapse" => IconName::ChevronsUp,
+        "view-columns" => IconName::Columns3,
+        "view-fit" => IconName::Maximize,
+        _ => IconName::Circle,
+    }
+}
+
 impl Shell {
     fn context_menu(&mut self, state: ContextMenuState, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().colors;
-        let actions = if state.target.process.is_some() {
+        let actions = if state.target.id.starts_with("service:") {
+            SERVICE_ACTIONS
+        } else if state.target.process.is_some() {
             PROCESS_ACTIONS
         } else {
             GENERIC_ACTIONS
@@ -3637,6 +3678,12 @@ impl Shell {
                     .flex()
                     .items_center()
                     .hover(|this| this.bg(theme.accent.opacity(0.22)))
+                    .child(
+                        Icon::new(ui_action_icon(id))
+                            .size(px(15.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(div().w(px(8.0)))
                     .child(action.label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.context = None;
@@ -5069,6 +5116,14 @@ const GENERIC_ACTIONS: &[ActionSpec] = &[
     ActionSpec { id: "copy", label: "Copy address / path", handler: action_copy },
 ];
 
+const SERVICE_ACTIONS: &[ActionSpec] = &[
+    ActionSpec { id: "service-start", label: "Start service", handler: action_service_start },
+    ActionSpec { id: "service-stop", label: "Stop service", handler: action_service_stop },
+    ActionSpec { id: "service-restart", label: "Restart service", handler: action_service_restart },
+    ActionSpec { id: "service-load", label: "Load service", handler: action_service_load },
+    ActionSpec { id: "service-unload", label: "Unload service", handler: action_service_unload },
+];
+
 fn action_details(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
     if let Some(key) = target.process {
         this.open_details(key, cx);
@@ -5082,6 +5137,147 @@ fn action_details_or_select(this: &mut Shell, target: &RowTarget, cx: &mut Conte
         this.open_details(key, cx);
     } else {
         action_copy(this, target, cx);
+    }
+}
+
+fn action_service_start(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
+    service_action(this, target, "start", cx);
+}
+
+fn action_service_stop(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
+    service_action(this, target, "stop", cx);
+}
+
+fn action_service_restart(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
+    service_action(this, target, "restart", cx);
+}
+
+fn action_service_load(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
+    service_action(this, target, "load", cx);
+}
+
+fn action_service_unload(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
+    service_action(this, target, "unload", cx);
+}
+
+fn service_action(this: &mut Shell, target: &RowTarget, action: &str, cx: &mut Context<Shell>) {
+    let Some(label) = target.id.strip_prefix("service:").map(str::to_string) else {
+        this.set_notice("No service is associated with this row", Tone::Muted, cx);
+        return;
+    };
+    let snapshot = this.stores.services.load_full();
+    let Some(service) = snapshot.services.iter().find(|service| service.label == label) else {
+        this.set_notice(format!("Service {label} is no longer present"), Tone::Muted, cx);
+        return;
+    };
+    let domain = service.domain.to_lowercase();
+    let system = domain.contains("system")
+        || service.service_type.to_lowercase().contains("daemon")
+        || service.service_type.to_lowercase().contains("system");
+    let helper = this.stores.helper.load_full();
+    if system {
+        if !helper.can("LaunchdSystem") {
+            let reason = helper
+                .capability("LaunchdSystem")
+                .map(|cap| cap.detail.clone())
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or_else(|| helper.remedy.clone());
+            this.set_notice(
+                format!(
+                    "System service {label} needs the helper ({}): {}",
+                    helper.state.label(),
+                    reason
+                ),
+                Tone::Warning,
+                cx,
+            );
+            return;
+        }
+        let ops = this.stores.helper_ops.load().as_ref().clone();
+        let Some(ops) = ops else {
+            this.set_notice("Helper is connected but not callable", Tone::Warning, cx);
+            return;
+        };
+        let result = if action == "restart" {
+            ops.launchd_action("stop", &label)
+                .and_then(|_| ops.launchd_action("start", &label))
+        } else {
+            ops.launchd_action(action, &label)
+        };
+        match result {
+            Ok(status) if status == 0 => {
+                this.set_notice(format!("{label}: {action} requested via helper"), Tone::Success, cx)
+            }
+            Ok(status) => this.set_notice(
+                format!("{label}: helper returned status {status} for {action}"),
+                Tone::Danger,
+                cx,
+            ),
+            Err(error) => this.set_notice(error, Tone::Danger, cx),
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let result = {
+        let uid = unsafe { libc::geteuid() };
+        let target = if domain.contains("gui") || service.service_type.to_lowercase().contains("agent") {
+            format!("gui/{uid}/{label}")
+        } else {
+            label.clone()
+        };
+        let command = match action {
+            "start" => vec!["kickstart".into(), "-k".into(), target.clone()],
+            "stop" => vec!["kill".into(), "SIGTERM".into(), target.clone()],
+            "restart" => vec!["kickstart".into(), "-k".into(), target.clone()],
+            "load" => vec!["load".into(), "-w".into(), target.clone()],
+            "unload" => vec!["unload".into(), "-w".into(), target.clone()],
+            _ => vec![],
+        };
+        if command.is_empty() {
+            Err(format!("unknown service action: {action}"))
+        } else {
+            match std::process::Command::new("launchctl").args(&command).output() {
+                Ok(output) if output.status.success() => Ok(format!("{label}: {action} completed")),
+                Ok(output) => Err(format!(
+                    "{label}: launchctl {action} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )),
+                Err(error) => Err(format!("launchctl {action}: {error}")),
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let result = {
+        let unit = service.label.clone();
+        let verb = match action {
+            "start" => "start",
+            "stop" => "stop",
+            "restart" => "restart",
+            "load" => "enable",
+            "unload" => "disable",
+            _ => "",
+        };
+        if verb.is_empty() {
+            Err(format!("unknown service action: {action}"))
+        } else {
+            match std::process::Command::new("systemctl")
+                .arg("--user")
+                .arg(verb)
+                .arg(&unit)
+                .output()
+            {
+                Ok(output) if output.status.success() => Ok(format!("{label}: {action} completed")),
+                Ok(output) => Err(format!(
+                    "{label}: systemctl {verb} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )),
+                Err(error) => Err(format!("systemctl {verb}: {error}")),
+            }
+        }
+    };
+    match result {
+        Ok(message) => this.set_notice(message, Tone::Success, cx),
+        Err(error) => this.set_notice(error, Tone::Danger, cx),
     }
 }
 
@@ -5245,6 +5441,9 @@ struct ChartSeries {
     name: String,
     values: Vec<f32>,
     color: Hsla,
+    /// Monotonic timestamp for every value. Empty means the series has no
+    /// timestamped source and must not be plotted as if it were continuous.
+    times: Vec<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -5420,9 +5619,12 @@ fn module_value(item: &StatsItem) -> (String, f32) {
 }
 
 fn mini_sparkline(series: &[ChartSeries], color: Hsla) -> AnyElement {
-    let values: Vec<f32> = series
-        .first()
+    let source = series.first();
+    let values: Vec<f32> = source
         .map(|series| series.values.iter().rev().take(60).rev().copied().collect())
+        .unwrap_or_default();
+    let times: Vec<Instant> = source
+        .map(|series| series.times.iter().rev().take(60).rev().copied().collect())
         .unwrap_or_default();
     let max = values.iter().copied().fold(1.0f32, f32::max).max(1.0);
     div()
@@ -5430,44 +5632,38 @@ fn mini_sparkline(series: &[ChartSeries], color: Hsla) -> AnyElement {
         .h(px(20.0))
         .flex_shrink_0()
         .child(canvas(
-            move |bounds, _window, _cx| (bounds, values.clone(), max),
-            move |_, (bounds, values, max), window, _cx| {
-                if values.len() < 2 {
+            move |bounds, _window, _cx| (bounds, values.clone(), times.clone(), max),
+            move |_, (bounds, values, times, max), window, _cx| {
+                if values.len() < 2 || times.len() != values.len() {
                     return;
                 }
                 let left = bounds.origin.x.as_f32();
                 let top = bounds.origin.y.as_f32();
                 let width = bounds.size.width.as_f32().max(1.0);
                 let height = bounds.size.height.as_f32().max(1.0);
-                let mut line = PathBuilder::stroke(px(1.0));
-                let mut fill = PathBuilder::fill();
-                let mut started = false;
-                for (index, value) in values.iter().enumerate() {
-                    let x = left + index as f32 / (values.len() - 1) as f32 * width;
-                    let y = top + height - (value.clamp(0.0, max) / max) * (height - 1.0) - 0.5;
-                    if started {
-                        line.line_to(point(px(x), px(y)));
-                    } else {
-                        line.move_to(point(px(x), px(y)));
-                        fill.move_to(point(px(x), px(top + height)));
-                        started = true;
+                let Some(newest) = times.last().copied() else {
+                    return;
+                };
+                let oldest = times.first().copied().unwrap_or(newest);
+                let span = newest
+                    .saturating_duration_since(oldest)
+                    .as_secs_f32()
+                    .max(0.001);
+                for (start, end) in uninformer_model::series_segments(&times) {
+                    let mut line = PathBuilder::stroke(px(1.0));
+                    for index in start..end {
+                        let elapsed = times[index].saturating_duration_since(oldest).as_secs_f32();
+                        let x = left + (elapsed / span).clamp(0.0, 1.0) * width;
+                        let y = top + height - (values[index].clamp(0.0, max) / max) * (height - 1.0) - 0.5;
+                        if index == start {
+                            line.move_to(point(px(x), px(y)));
+                        } else {
+                            line.line_to(point(px(x), px(y)));
+                        }
                     }
-                    fill.line_to(point(px(x), px(y)));
-                }
-                fill.line_to(point(px(left + width), px(top + height)));
-                fill.close();
-                if let Ok(path) = fill.build() {
-                    let _ = window.paint_path(
-                        path,
-                        linear_gradient(
-                            0.0,
-                            linear_color_stop(color.opacity(0.30), 0.0),
-                            linear_color_stop(color, 1.0),
-                        ),
-                    );
-                }
-                if let Ok(path) = line.build() {
-                    let _ = window.paint_path(path, color);
+                    if let Ok(path) = line.build() {
+                        let _ = window.paint_path(path, color);
+                    }
                 }
             },
         ))
@@ -5490,6 +5686,52 @@ fn chart_element<T: ChartHost + 'static>(
     stacked: bool,
 ) -> AnyElement {
     chart_element_sized(host, cx, id, title, series, percent, suffix, stacked, 168.0, true, true)
+}
+
+fn paint_chart_segment(
+    window: &mut Window,
+    top_points: &[(f32, f32)],
+    bottom_points: &[(f32, f32)],
+    color: Hsla,
+    percent: bool,
+    stroke: Hsla,
+) {
+    if top_points.len() < 2 {
+        return;
+    }
+    let mut fill = PathBuilder::fill();
+    fill.move_to(point(px(top_points[0].0), px(top_points[0].1)));
+    for (x, y) in top_points.iter().skip(1) {
+        fill.line_to(point(px(*x), px(*y)));
+    }
+    for (x, y) in bottom_points.iter().rev() {
+        fill.line_to(point(px(*x), px(*y)));
+    }
+    fill.close();
+    if let Ok(path) = fill.build() {
+        let _ = window.paint_path(
+            path,
+            linear_gradient(
+                0.0,
+                linear_color_stop(
+                    if percent { color.opacity(0.30) } else { color.opacity(0.10) },
+                    0.0,
+                ),
+                linear_color_stop(
+                    if percent { color } else { color.opacity(0.28) },
+                    1.0,
+                ),
+            ),
+        );
+    }
+    let mut line = PathBuilder::stroke(px(1.4));
+    line.move_to(point(px(top_points[0].0), px(top_points[0].1)));
+    for (x, y) in top_points.iter().skip(1) {
+        line.line_to(point(px(*x), px(*y)));
+    }
+    if let Ok(path) = line.build() {
+        let _ = window.paint_path(path, stroke);
+    }
 }
 
 fn chart_element_sized<T: ChartHost + 'static>(
@@ -5540,24 +5782,26 @@ fn chart_element_sized<T: ChartHost + 'static>(
     } else {
         (max_sample * 1.35).max(floor)
     };
+    let newest_time = series
+        .iter()
+        .filter_map(|series| series.times.last().copied())
+        .max();
+    let stale_age = newest_time.map(|at| at.elapsed());
     let tooltip = state.index.map(|index| {
-        let age = series
-            .iter()
-            .map(|series| series.values.len())
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1)
-            .saturating_sub(index);
+        let age = newest_time
+            .zip(series.iter().find_map(|series| series.times.get(index).copied()))
+            .map(|(newest, at)| newest.saturating_duration_since(at).as_secs())
+            .unwrap_or(0);
         let lines: Vec<String> = series
             .iter()
             .enumerate()
             .filter(|(series_index, _)| !hidden.contains(series_index))
             .map(|(_, series)| {
                 let value = series.values.get(index).copied().unwrap_or(0.0);
-                format!("{}: {:.1}{}", series.name, value, suffix)
+                format!("{} {:.1}{}", series.name, value, suffix)
             })
             .collect();
-        format!("-{}s · {}", age, lines.join(" · "))
+        format!("{}s ago\n{}", age, lines.join("\n"))
     });
     let tooltip_left = state.relative.map(|relative| {
         let (left, _, width, _) = origin.get();
@@ -5571,6 +5815,8 @@ fn chart_element_sized<T: ChartHost + 'static>(
     let grid = theme.border;
     let power_chart = id.contains("power");
     let stroke_override = theme.foreground;
+    let range_secs = range.max(1) as f32;
+    let newest_for_canvas = newest_time;
     let canvas = canvas(
         move |bounds, _window, _cx| {
             (
@@ -5585,9 +5831,11 @@ fn chart_element_sized<T: ChartHost + 'static>(
                 show_axes,
                 power_chart,
                 stroke_override,
+                newest_for_canvas,
+                range_secs,
             )
         },
-        move |_, (bounds, series, hidden, origin, hover, max, grid, stacked, show_axes, power_chart, stroke_override), window, _cx| {
+        move |_, (bounds, series, hidden, origin, hover, max, grid, stacked, show_axes, power_chart, stroke_override, newest, range_secs), window, _cx| {
             origin.set((
                 bounds.origin.x.as_f32(),
                 bounds.origin.y.as_f32(),
@@ -5608,73 +5856,68 @@ fn chart_element_sized<T: ChartHost + 'static>(
                 }
             }
             let mut stack_base = vec![0.0f32; series.iter().map(|s| s.values.len()).max().unwrap_or(0)];
+            let window_end = newest;
             for (series_index, series) in series.iter().enumerate() {
                 if hidden.contains(&series_index) || series.values.len() < 2 {
                     continue;
                 }
-                let mut fill = PathBuilder::fill();
-                let mut line = PathBuilder::stroke(px(if power_chart { 2.0 } else { 1.4 }));
-                let mut started = false;
-                let mut top_points = Vec::with_capacity(series.values.len());
-                let mut bottom_points = Vec::with_capacity(series.values.len());
+                if series.times.len() != series.values.len() || series.times.len() < 2 {
+                    continue;
+                }
+                let Some(end) = window_end else { continue };
+                let window_start = end
+                    .checked_sub(Duration::from_secs_f32(range_secs))
+                    .unwrap_or(end);
+                let gap = uninformer_model::gap_threshold(&series.times);
+                let mut top_points: Vec<(f32, f32)> = Vec::new();
+                let mut bottom_points: Vec<(f32, f32)> = Vec::new();
                 for (index, value) in series.values.iter().enumerate() {
-                    let x = left + index as f32 / (series.values.len() - 1) as f32 * width;
+                    let at = series.times[index];
+                    if at < window_start {
+                        continue;
+                    }
+                    if let Some(previous) = top_points.len().checked_sub(1) {
+                        let _ = previous;
+                        if at.saturating_duration_since(series.times[index - 1]) > gap
+                            && !top_points.is_empty()
+                        {
+                            paint_chart_segment(
+                                window,
+                                &top_points,
+                                &bottom_points,
+                                series.color,
+                                percent,
+                                if power_chart { stroke_override } else { series.color },
+                            );
+                            top_points.clear();
+                            bottom_points.clear();
+                        }
+                    }
+                    let elapsed = at.saturating_duration_since(window_start).as_secs_f32();
+                    let x = left + (elapsed / range_secs).clamp(0.0, 1.0) * width;
                     let base = if stacked { stack_base[index] } else { 0.0 };
                     let value = if stacked { base + *value } else { *value };
                     let y = top + height - (value.clamp(0.0, max) / max) * (height - 4.0) - 2.0;
                     let base_y = top + height - (base.clamp(0.0, max) / max) * (height - 4.0) - 2.0;
-                    top_points.push((x, y));
-                    bottom_points.push((x, base_y));
-                    if !started {
-                        line.move_to(point(px(x), px(y)));
-                        started = true;
+                    if top_points.is_empty() {
+                        top_points.push((x, y));
+                        bottom_points.push((x, base_y));
                     } else {
-                        line.line_to(point(px(x), px(y)));
+                        top_points.push((x, y));
+                        bottom_points.push((x, base_y));
                     }
                     if stacked {
                         stack_base[index] = value;
                     }
                 }
-                if let Some((x, y)) = top_points.first().copied() {
-                    fill.move_to(point(px(x), px(y)));
-                }
-                for (x, y) in top_points.iter().skip(1) {
-                    fill.line_to(point(px(*x), px(*y)));
-                }
-                for (x, y) in bottom_points.iter().rev() {
-                    fill.line_to(point(px(*x), px(*y)));
-                }
-                fill.close();
-                if let Ok(path) = fill.build() {
-                    let _ = window.paint_path(
-                        path,
-                        linear_gradient(
-                            0.0,
-                            linear_color_stop(
-                                if percent {
-                                    series.color.opacity(0.30)
-                                } else {
-                                    series.color.opacity(0.10)
-                                },
-                                0.0,
-                            ),
-                            linear_color_stop(
-                                if percent {
-                                    series.color
-                                } else {
-                                    series.color.opacity(0.28)
-                                },
-                                1.0,
-                            ),
-                        ),
-                    );
-                }
-                if let Ok(path) = line.build() {
-                    let _ = window.paint_path(
-                        path,
-                        if power_chart { stroke_override } else { series.color },
-                    );
-                }
+                paint_chart_segment(
+                    window,
+                    &top_points,
+                    &bottom_points,
+                    series.color,
+                    percent,
+                    if power_chart { stroke_override } else { series.color },
+                );
             }
             if let Some(relative) = hover {
                 let x = left + relative.clamp(0.0, 1.0) * width;
@@ -5701,6 +5944,21 @@ fn chart_element_sized<T: ChartHost + 'static>(
                 .child(title.to_string()),
         )
         .child(div().flex_1());
+    if let Some(age) = stale_age {
+        let limit = series
+            .iter()
+            .find(|series| series.times.len() >= 2)
+            .map(|series| uninformer_model::gap_threshold(&series.times))
+            .unwrap_or(Duration::from_secs(3));
+        if age > limit {
+            header = header.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(cx.theme().colors.warning)
+                    .child(format!("stale · last sample {}s ago", age.as_secs())),
+            );
+        }
+    }
     for (index, series) in series.iter().enumerate().filter(|_| show_header) {
         let id_for_toggle = id.clone();
         let series_name = series.name.clone();
@@ -6501,7 +6759,7 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
         cx,
         "detail-cpu",
         "CPU",
-        vec![ChartSeries { name: "CPU".into(), values: cpu, color: palette.kernel }],
+        vec![ChartSeries { times: Vec::new(), name: "CPU".into(), values: cpu, color: palette.kernel }],
         true,
         "%",
         false,
@@ -6511,7 +6769,7 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
         cx,
         "detail-memory",
         "Memory",
-        vec![ChartSeries { name: "Memory".into(), values: mem, color: palette.memory }],
+        vec![ChartSeries { times: Vec::new(), name: "Memory".into(), values: mem, color: palette.memory }],
         false,
         " MB",
         false,
@@ -6521,7 +6779,7 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
         cx,
         "detail-disk",
         "Disk",
-        vec![ChartSeries { name: "Disk".into(), values: disk, color: palette.io_read }],
+        vec![ChartSeries { times: Vec::new(), name: "Disk".into(), values: disk, color: palette.io_read }],
         false,
         " KB/s",
         false,
@@ -6830,15 +7088,22 @@ struct MonitorView {
     rail_width: f32,
     one_graph_per_cpu: bool,
     gpu_history: HashMap<String, VecDeque<f32>>,
+    gpu_history_times: HashMap<String, VecDeque<Instant>>,
     npu_history: HashMap<String, VecDeque<f32>>,
+    npu_history_times: HashMap<String, VecDeque<Instant>>,
     sensor_history: HashMap<String, VecDeque<f32>>,
+    sensor_history_times: HashMap<String, VecDeque<Instant>>,
     power_history: VecDeque<f32>,
     thermal_history: VecDeque<f32>,
     last_sensor_generation: u64,
     last_sensor_rows: Vec<uninformer_model::SensorRecord>,
     last_sensor_seen: Option<Instant>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
+    network_history_times: HashMap<String, VecDeque<Instant>>,
     disk_history: HashMap<String, VecDeque<(f32, f32)>>,
+    disk_history_times: HashMap<String, VecDeque<Instant>>,
+    power_history_times: VecDeque<Instant>,
+    thermal_history_times: VecDeque<Instant>,
     last_gpu_sample: Option<Instant>,
     last_network_sample: Option<Instant>,
     last_disk_sample: Option<Instant>,
@@ -6927,15 +7192,22 @@ impl MonitorView {
             rail_width: settings.statistics_rail_width,
             one_graph_per_cpu: settings.one_graph_per_cpu,
             gpu_history: HashMap::new(),
+            gpu_history_times: HashMap::new(),
             npu_history: HashMap::new(),
+            npu_history_times: HashMap::new(),
             sensor_history: HashMap::new(),
+            sensor_history_times: HashMap::new(),
             power_history: VecDeque::new(),
             thermal_history: VecDeque::new(),
             last_sensor_generation: u64::MAX,
             last_sensor_rows: Vec::new(),
             last_sensor_seen: None,
             network_history: HashMap::new(),
+            network_history_times: HashMap::new(),
             disk_history: HashMap::new(),
+            disk_history_times: HashMap::new(),
+            power_history_times: VecDeque::new(),
+            thermal_history_times: VecDeque::new(),
             last_gpu_sample: None,
             last_network_sample: None,
             last_disk_sample: None,
@@ -7421,47 +7693,74 @@ impl MonitorView {
                     .get(index)
                     .map(|values| slice_last(values, range))
                     .unwrap_or_default();
+                let user_times = uninformer_model::last_times(
+                    history.stamps.iter().copied(),
+                    user.len(),
+                );
+                let kernel_times = uninformer_model::last_times(
+                    history.stamps.iter().copied(),
+                    kernel.len(),
+                );
                 let percent = sample.per_core.get(index).copied().unwrap_or(0.0);
                 cores.push((
                     format!("CPU {index}  {}  {percent:.1}%", kind.label()),
                     kernel,
                     user,
+                    kernel_times,
+                    user_times,
                 ));
             }
             let mut grid = div()
                 .id("cpu-per-core-grid")
                 .flex()
-                .flex_row()
-                .flex_wrap()
+                .flex_col()
                 .gap_2()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll();
-            for (index, (title, kernel, user)) in cores.into_iter().enumerate() {
-                grid = grid.child(chart_element_sized(
-                    self,
-                    cx,
-                    &format!("cpu-core-{index}"),
-                    &title,
-                    vec![
-                        ChartSeries {
-                            name: "Kernel".into(),
-                            values: kernel,
-                            color: palette.kernel,
-                        },
-                        ChartSeries {
-                            name: "User".into(),
-                            values: user,
-                            color: palette.user,
-                        },
-                    ],
-                    true,
-                    "%",
-                    true,
-                    140.0,
-                    false,
-                    true,
-                ));
+            for (chunk_index, chunk) in cores.chunks(2).enumerate() {
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_shrink_0();
+                for (index, (title, kernel, user, kernel_times, user_times)) in chunk.iter().enumerate() {
+                    let absolute = chunk_index * 2 + index;
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(chart_element_sized(
+                                self,
+                                cx,
+                                &format!("cpu-core-{absolute}"),
+                                title,
+                                vec![
+                                    ChartSeries {
+                                        times: kernel_times.clone(),
+                                        name: "Kernel".into(),
+                                        values: kernel.clone(),
+                                        color: palette.kernel,
+                                    },
+                                    ChartSeries {
+                                        times: user_times.clone(),
+                                        name: "User".into(),
+                                        values: user.clone(),
+                                        color: palette.user,
+                                    },
+                                ],
+                                true,
+                                "%",
+                                true,
+                                140.0,
+                                false,
+                                true,
+                            )),
+                    );
+                }
+                grid = grid.child(row);
             }
             grid.into_any_element()
         } else if active.series.is_empty() {
@@ -7853,10 +8152,14 @@ fn record_device_history(view: &mut MonitorView) {
         view.last_gpu_sample = gpus.sampled_at;
         for adapter in &gpus.adapters {
             let value = adapter.utilization_percent.value().copied().unwrap_or(0.0);
+            let at = gpus.sampled_at.unwrap_or_else(Instant::now);
             let history = view.gpu_history.entry(adapter.name.clone()).or_default();
             history.push_back(value);
+            let times = view.gpu_history_times.entry(adapter.name.clone()).or_default();
+            times.push_back(at);
             while history.len() > 3600 {
                 history.pop_front();
+                times.pop_front();
             }
         }
     }
@@ -7864,10 +8167,14 @@ fn record_device_history(view: &mut MonitorView) {
     if npus.sampled_at.is_some() {
         for device in &npus.devices {
             if let Some(value) = device.utilization_percent.value().copied() {
+                let at = npus.sampled_at.unwrap_or_else(Instant::now);
                 let history = view.npu_history.entry(device.name.clone()).or_default();
                 history.push_back(value);
+                let times = view.npu_history_times.entry(device.name.clone()).or_default();
+                times.push_back(at);
                 while history.len() > 3600 {
                     history.pop_front();
+                    times.pop_front();
                 }
             }
         }
@@ -7876,10 +8183,14 @@ fn record_device_history(view: &mut MonitorView) {
     if network.sampled_at != view.last_network_sample && network.sampled_at.is_some() {
         view.last_network_sample = network.sampled_at;
         for interface in &network.interfaces {
+            let at = network.sampled_at.unwrap_or_else(Instant::now);
             let history = view.network_history.entry(interface.name.clone()).or_default();
             history.push_back((interface.rx_bps as f32, interface.tx_bps as f32));
+            let times = view.network_history_times.entry(interface.name.clone()).or_default();
+            times.push_back(at);
             while history.len() > 3600 {
                 history.pop_front();
+                times.pop_front();
             }
         }
     }
@@ -7893,10 +8204,14 @@ fn record_device_history(view: &mut MonitorView) {
             ) else {
                 continue;
             };
+            let at = disks.sampled_at.unwrap_or_else(Instant::now);
             let history = view.disk_history.entry(disk.device.clone()).or_default();
             history.push_back((read as f32, write as f32));
+            let times = view.disk_history_times.entry(disk.device.clone()).or_default();
+            times.push_back(at);
             while history.len() > 3600 {
                 history.pop_front();
+                times.pop_front();
             }
         }
     }
@@ -7912,13 +8227,101 @@ fn record_sensor_history(view: &mut MonitorView) {
         return;
     }
     view.last_sensor_generation = sensors.generation;
+    let at = sensors.sampled_at.unwrap_or_else(Instant::now);
     for sensor in &sensors.sensors {
         if let Some(value) = sensor.value.value().copied() {
             let history = view.sensor_history.entry(sensor.name.clone()).or_default();
             history.push_back(value as f32);
+            let times = view.sensor_history_times.entry(sensor.name.clone()).or_default();
+            times.push_back(at);
             while history.len() > 3600 {
                 history.pop_front();
+                times.pop_front();
             }
+        }
+    }
+    if let Some(pstr) = sensors
+        .sensors
+        .iter()
+        .find(|sensor| sensor.name.contains("PSTR"))
+        .and_then(|sensor| sensor.value.value().copied())
+    {
+        view.power_history.push_back(pstr as f32);
+        view.power_history_times.push_back(at);
+        while view.power_history.len() > 3600 {
+            view.power_history.pop_front();
+            view.power_history_times.pop_front();
+        }
+    }
+    let max_temp = sensors
+        .sensors
+        .iter()
+        .filter(|sensor| sensor.unit.contains('C') || sensor.unit.contains('°'))
+        .filter_map(|sensor| sensor.value.value().copied())
+        .fold(f32::NEG_INFINITY, |acc, value| acc.max(value as f32));
+    if max_temp.is_finite() {
+        view.thermal_history.push_back(max_temp);
+        view.thermal_history_times.push_back(at);
+        while view.thermal_history.len() > 3600 {
+            view.thermal_history.pop_front();
+            view.thermal_history_times.pop_front();
+        }
+    }
+}
+
+fn attach_chart_times(
+    items: &mut [StatsItem],
+    history: &uninformer_model::HistoryData,
+    view: &MonitorView,
+    _range: u64,
+) {
+    for item in items.iter_mut() {
+        for series in &mut item.series {
+            let len = series.values.len();
+            let times = if let Some(sensor) = history.sensor_stamps.get(&series.name) {
+                uninformer_model::last_times(sensor.iter().copied(), len)
+            } else if item.id == "power" {
+                uninformer_model::last_times(view.power_history_times.iter().copied(), len)
+            } else if item.id == "thermals" {
+                uninformer_model::last_times(view.thermal_history_times.iter().copied(), len)
+            } else if item.id.starts_with("npu") {
+                history
+                    .npu_util_stamps
+                    .get(&series.name)
+                    .map(|stamps| uninformer_model::last_times(stamps.iter().copied(), len))
+                    .or_else(|| {
+                        view.npu_history_times
+                            .get(&series.name)
+                            .map(|stamps| uninformer_model::last_times(stamps.iter().copied(), len))
+                    })
+                    .unwrap_or_default()
+            } else if let Some(device) = item.id.strip_prefix("disk:") {
+                view.disk_history_times
+                    .get(device)
+                    .map(|stamps| uninformer_model::last_times(stamps.iter().copied(), len))
+                    .unwrap_or_default()
+            } else if let Some(interface) = item.id.strip_prefix("net:") {
+                view.network_history_times
+                    .get(interface)
+                    .map(|stamps| uninformer_model::last_times(stamps.iter().copied(), len))
+                    .unwrap_or_default()
+            } else if item.id.starts_with("gpu") {
+                history
+                    .gpu_temp_stamps
+                    .get(&series.name)
+                    .map(|stamps| uninformer_model::last_times(stamps.iter().copied(), len))
+                    .or_else(|| {
+                        view.gpu_history_times
+                            .get(&series.name)
+                            .map(|stamps| uninformer_model::last_times(stamps.iter().copied(), len))
+                    })
+                    .unwrap_or_else(|| uninformer_model::last_times(history.stamps.iter().copied(), len))
+            } else if item.id == "io" || item.id == "memory" || item.id == "battery" {
+                uninformer_model::last_times(history.stamps.iter().copied(), len)
+            } else {
+                uninformer_model::last_times(history.stamps.iter().copied(), len)
+            };
+            series.times = times;
         }
     }
 }
@@ -7943,8 +8346,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             sample.cpu_system_percent, sample.cpu_user_percent, idle
         ),
         series: vec![
-            ChartSeries { name: "Kernel".into(), values: cpu_system, color: palette.kernel },
-            ChartSeries { name: "User".into(), values: cpu_user, color: palette.user },
+            ChartSeries { times: Vec::new(), name: "Kernel".into(), values: cpu_system, color: palette.kernel },
+            ChartSeries { times: Vec::new(), name: "User".into(), values: cpu_user, color: palette.user },
         ],
         percent: true,
         suffix: "%",
@@ -7985,7 +8388,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         id: "memory".to_string(),
         title: "Memory".to_string(),
         subtitle: format!("{:.1}% used", if sample.mem_total > 0 { sample.mem_used as f64 / sample.mem_total as f64 * 100.0 } else { 0.0 }),
-        series: vec![ChartSeries { name: "Used".into(), values: memory, color: palette.memory }],
+        series: vec![ChartSeries { times: Vec::new(), name: "Used".into(), values: memory, color: palette.memory }],
         percent: true,
         suffix: "%",
         stacked: false,
@@ -8010,8 +8413,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         title: "I/O".to_string(),
         subtitle: format!("R {}  W {}", format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64), format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64)),
         series: vec![
-            ChartSeries { name: "Read".into(), values: disk_read, color: palette.io_read },
-            ChartSeries { name: "Write".into(), values: disk_write, color: palette.io_write },
+            ChartSeries { times: Vec::new(), name: "Read".into(), values: disk_read, color: palette.io_read },
+            ChartSeries { times: Vec::new(), name: "Write".into(), values: disk_write, color: palette.io_write },
         ],
         percent: false,
         suffix: " B/s",
@@ -8049,7 +8452,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                 Some(value) => format!("{value:.1}% utilized"),
                 None => "Utilization unavailable".to_string(),
             },
-            series: vec![ChartSeries { name: "GPU".into(), values, color: palette.gpu }],
+            series: vec![ChartSeries { times: Vec::new(), name: "GPU".into(), values, color: palette.gpu }],
             percent: true,
             suffix: "%",
             stacked: false,
@@ -8140,7 +8543,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             series: if values.is_empty() {
                 Vec::new()
             } else {
-                vec![ChartSeries { name: "NPU".into(), values, color: palette.npu }]
+                vec![ChartSeries { times: Vec::new(), name: "NPU".into(), values, color: palette.npu }]
             },
             percent: npu_percent,
             suffix: npu_suffix,
@@ -8192,8 +8595,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         title: "Disk".to_string(),
         subtitle: format!("{} volumes", disks.disks.len()),
         series: vec![
-            ChartSeries { name: "Read".into(), values: disk_read, color: palette.io_read },
-            ChartSeries { name: "Write".into(), values: disk_write, color: palette.io_write },
+            ChartSeries { times: Vec::new(), name: "Read".into(), values: disk_read, color: palette.io_read },
+            ChartSeries { times: Vec::new(), name: "Write".into(), values: disk_write, color: palette.io_write },
         ],
         percent: false,
         suffix: " B/s",
@@ -8205,10 +8608,14 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     if npus.sampled_at.is_some() {
         for device in &npus.devices {
             if let Some(value) = device.utilization_percent.value().copied() {
+                let at = npus.sampled_at.unwrap_or_else(Instant::now);
                 let history = view.npu_history.entry(device.name.clone()).or_default();
                 history.push_back(value);
+                let times = view.npu_history_times.entry(device.name.clone()).or_default();
+                times.push_back(at);
                 while history.len() > 3600 {
                     history.pop_front();
+                    times.pop_front();
                 }
             }
         }
@@ -8217,10 +8624,14 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     if network.sampled_at != view.last_network_sample && network.sampled_at.is_some() {
         view.last_network_sample = network.sampled_at;
         for interface in &network.interfaces {
+            let at = network.sampled_at.unwrap_or_else(Instant::now);
             let history = view.network_history.entry(interface.name.clone()).or_default();
             history.push_back((interface.rx_bps as f32, interface.tx_bps as f32));
+            let times = view.network_history_times.entry(interface.name.clone()).or_default();
+            times.push_back(at);
             while history.len() > 3600 {
                 history.pop_front();
+                times.pop_front();
             }
         }
     }
@@ -8256,8 +8667,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             network.interfaces.iter().filter(|interface| !interface.loopback).count()
         ),
         series: vec![
-            ChartSeries { name: "Receive".into(), values: net_rx, color: palette.net_rx },
-            ChartSeries { name: "Send".into(), values: net_tx, color: palette.net_tx },
+            ChartSeries { times: Vec::new(), name: "Receive".into(), values: net_rx, color: palette.net_rx },
+            ChartSeries { times: Vec::new(), name: "Send".into(), values: net_tx, color: palette.net_tx },
         ],
         percent: false,
         suffix: " B/s",
@@ -8277,29 +8688,6 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         .last_sensor_seen
         .map(|at| at.elapsed().as_secs())
         .unwrap_or(0);
-    if let Some(value) = sensors
-        .sensors
-        .iter()
-        .find(|sensor| sensor.name.contains("PSTR"))
-        .and_then(|sensor| sensor.value.value().copied())
-    {
-        view.power_history.push_back(value as f32);
-        while view.power_history.len() > 3600 {
-            view.power_history.pop_front();
-        }
-    }
-    let max_temp = sensors
-        .sensors
-        .iter()
-        .filter(|sensor| sensor.unit.contains('C') || sensor.unit.contains('°'))
-        .filter_map(|sensor| sensor.value.value().copied())
-        .fold(f32::NEG_INFINITY, |acc, value| acc.max(value as f32));
-    if max_temp.is_finite() {
-        view.thermal_history.push_back(max_temp);
-        while view.thermal_history.len() > 3600 {
-            view.thermal_history.pop_front();
-        }
-    }
     let mut thermal_series = Vec::new();
     for sensor in sensors
         .sensors
@@ -8313,6 +8701,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             let values = slice_last(values, range);
             if values.len() >= 2 {
                 thermal_series.push(ChartSeries {
+                    times: Vec::new(),
                     name: sensor.name.clone(),
                     values,
                     color: palette.io_write,
@@ -8322,6 +8711,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     }
     if thermal_series.is_empty() && view.thermal_history.len() >= 2 {
         thermal_series.push(ChartSeries {
+            times: Vec::new(),
             name: "Max temperature".into(),
             values: slice_last(
                 &view.thermal_history.iter().copied().collect::<Vec<_>>(),
@@ -8350,6 +8740,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                 combined.push(if value.is_finite() { value } else { 0.0 });
             }
             thermal_series.push(ChartSeries {
+                times: Vec::new(),
                 name: "Max temperature".into(),
                 values: slice_last(&combined, range),
                 color: palette.io_write,
@@ -8361,6 +8752,38 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         "Data age".into(),
         format!("{sensor_age}s ago"),
     ));
+    let fan_sensors: Vec<_> = sensors
+        .sensors
+        .iter()
+        .filter(|sensor| sensor.name.to_lowercase().contains("fan"))
+        .collect();
+    if fan_sensors.is_empty() {
+        thermal_details.push((
+            "Fan control".into(),
+            "Unavailable (no SMC fan keys)".into(),
+        ));
+    } else {
+        for fan in &fan_sensors {
+            thermal_details.push((
+                fan.name.clone(),
+                format!("{} {}", field_or_reason(&fan.value), fan.unit),
+            ));
+        }
+        let helper = view.stores.helper.load_full();
+        let reason = if helper.can("SmcWrite") {
+            "Available via helper".to_string()
+        } else {
+            format!(
+                "Unavailable ({})",
+                helper
+                    .capability("SmcWrite")
+                    .map(|cap| cap.detail.clone())
+                    .filter(|detail| !detail.is_empty())
+                    .unwrap_or_else(|| helper.remedy.clone())
+            )
+        };
+        thermal_details.push(("Fan control".into(), reason));
+    }
     for sensor in sensors.sensors.iter().filter(|sensor| {
         sensor.unit.contains('C') || sensor.unit.contains('°') || sensor.category == "power"
     }) {
@@ -8417,7 +8840,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             series: {
                 let values = history_slice(&history.power, range);
                 if values.len() >= 2 {
-                    vec![ChartSeries { name: "Charge".into(), values, color: palette.memory }]
+                    vec![ChartSeries { times: Vec::new(), name: "Charge".into(), values, color: palette.memory }]
                 } else {
                     Vec::new()
                 }
@@ -8450,7 +8873,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                 range,
             );
             if values.len() >= 2 {
-                vec![ChartSeries { name: "System power".into(), values, color: palette.io_read }]
+                vec![ChartSeries { times: Vec::new(), name: "System power".into(), values, color: palette.io_read }]
             } else {
                 Vec::new()
             }
@@ -8542,8 +8965,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         let write: Vec<f32> = history_pair.iter().map(|(_, write)| *write).collect();
         let series = if read.len() >= 2 {
             vec![
-                ChartSeries { name: "Read".into(), values: slice_last(&read, range), color: palette.io_read },
-                ChartSeries { name: "Write".into(), values: slice_last(&write, range), color: palette.io_write },
+                ChartSeries { times: Vec::new(), name: "Read".into(), values: slice_last(&read, range), color: palette.io_read },
+                ChartSeries { times: Vec::new(), name: "Write".into(), values: slice_last(&write, range), color: palette.io_write },
             ]
         } else {
             Vec::new()
@@ -8596,8 +9019,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         let tx: Vec<f32> = history_pair.iter().map(|(_, tx)| *tx).collect();
         let series = if rx.len() >= 2 {
             vec![
-                ChartSeries { name: "Receive".into(), values: slice_last(&rx, range), color: palette.net_rx },
-                ChartSeries { name: "Send".into(), values: slice_last(&tx, range), color: palette.net_tx },
+                ChartSeries { times: Vec::new(), name: "Receive".into(), values: slice_last(&rx, range), color: palette.net_rx },
+                ChartSeries { times: Vec::new(), name: "Send".into(), values: slice_last(&tx, range), color: palette.net_tx },
             ]
         } else {
             Vec::new()
@@ -8635,6 +9058,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             unavailable: None,
         });
     }
+    attach_chart_times(&mut items, &history, view, range);
     items
 }
 
@@ -8957,4 +9381,3 @@ fn per_core_strip(
     strip = strip.child(legend);
     strip.into_any_element()
 }
-

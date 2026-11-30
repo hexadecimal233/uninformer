@@ -315,9 +315,14 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             .spawn(move || {
                 let mut generation = 0u64;
                 let mut history = HistoryData::default();
+                let mut last_sensor_generation = 0u64;
+                let mut last_npu_generation = 0u64;
+                let mut last_gpu_generation = 0u64;
                 while !system_stop.load(Ordering::Relaxed) {
                     let started = Instant::now();
+                    let sample_time = Instant::now();
                     let sample = system_source.sample();
+                    push_stamp(&mut history.stamps, sample_time);
                     let memory_percent = if sample.mem_total > 0 {
                         sample.mem_used as f32 / sample.mem_total as f32 * 100.0
                     } else {
@@ -356,28 +361,50 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         push(&mut history.ac_state, if charging { 1.0 } else { 0.0 });
                     }
                     let sensors = system_stores.sensors.load_full();
-                    for sensor in &sensors.sensors {
-                        if let Some(value) = sensor.value.value().copied() {
-                            let series = history.sensors.entry(sensor.name.clone()).or_default();
-                            push(series, value as f32);
+                    if sensors.sampled_at.is_some()
+                        && sensors.generation != last_sensor_generation
+                    {
+                        last_sensor_generation = sensors.generation;
+                        let at = sensors.sampled_at.unwrap_or(sample_time);
+                        for sensor in &sensors.sensors {
+                            if let Some(value) = sensor.value.value().copied() {
+                                let series = history.sensors.entry(sensor.name.clone()).or_default();
+                                push(series, value as f32);
+                                push_stamp(
+                                    history.sensor_stamps.entry(sensor.name.clone()).or_default(),
+                                    at,
+                                );
+                            }
                         }
                     }
                     let npus = system_stores.npus.load_full();
-                    for device in &npus.devices {
-                        if let Some(value) = device.power_watts.value().copied() {
-                            push(history.npu_power.entry(device.name.clone()).or_default(), value);
-                        }
-                        if let Some(value) = device.utilization_percent.value().copied() {
-                            push(history.npu_util.entry(device.name.clone()).or_default(), value);
+                    if npus.sampled_at.is_some() && npus.generation != last_npu_generation {
+                        last_npu_generation = npus.generation;
+                        let at = npus.sampled_at.unwrap_or(sample_time);
+                        for device in &npus.devices {
+                            if let Some(value) = device.power_watts.value().copied() {
+                                push(history.npu_power.entry(device.name.clone()).or_default(), value);
+                                push_stamp(history.npu_power_stamps.entry(device.name.clone()).or_default(), at);
+                            }
+                            if let Some(value) = device.utilization_percent.value().copied() {
+                                push(history.npu_util.entry(device.name.clone()).or_default(), value);
+                                push_stamp(history.npu_util_stamps.entry(device.name.clone()).or_default(), at);
+                            }
                         }
                     }
                     let gpus = system_stores.gpus.load_full();
-                    for adapter in &gpus.adapters {
-                        if let Some(value) = adapter.power_watts.value().copied() {
-                            push(history.gpu_power.entry(adapter.name.clone()).or_default(), value);
-                        }
-                        if let Some(value) = adapter.temperature_c.value().copied() {
-                            push(history.gpu_temp.entry(adapter.name.clone()).or_default(), value);
+                    if gpus.sampled_at.is_some() && gpus.generation != last_gpu_generation {
+                        last_gpu_generation = gpus.generation;
+                        let at = gpus.sampled_at.unwrap_or(sample_time);
+                        for adapter in &gpus.adapters {
+                            if let Some(value) = adapter.power_watts.value().copied() {
+                                push(history.gpu_power.entry(adapter.name.clone()).or_default(), value);
+                                push_stamp(history.gpu_power_stamps.entry(adapter.name.clone()).or_default(), at);
+                            }
+                            if let Some(value) = adapter.temperature_c.value().copied() {
+                                push(history.gpu_temp.entry(adapter.name.clone()).or_default(), value);
+                                push_stamp(history.gpu_temp_stamps.entry(adapter.name.clone()).or_default(), at);
+                            }
                         }
                     }
 
@@ -580,6 +607,14 @@ fn spawn_snapshot_thread<T, Sample, Store, Bump>(
             })
             .expect("spawn snapshot sampler"),
     );
+}
+
+fn push_stamp(series: &mut Vec<Instant>, value: Instant) {
+    series.push(value);
+    let cap = HISTORY_CAPACITY.load(Ordering::Relaxed).clamp(60, 86_400) as usize;
+    if series.len() > cap {
+        series.remove(0);
+    }
 }
 
 fn push(series: &mut Vec<f32>, value: f32) {

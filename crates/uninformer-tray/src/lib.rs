@@ -149,6 +149,18 @@ pub struct TrayUpdate<'a> {
     pub gpu_history: &'a [f32],
 }
 
+fn short_rate(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        "0".to_string()
+    } else if bps >= 1_048_576.0 {
+        format!("{:.0}M", bps / 1_048_576.0)
+    } else if bps >= 1024.0 {
+        format!("{:.0}K", bps / 1024.0)
+    } else {
+        format!("{bps:.0}")
+    }
+}
+
 impl TrayUpdate<'_> {
     fn history(&self, metric: TrayMetric) -> &[f32] {
         match metric {
@@ -167,9 +179,9 @@ impl TrayUpdate<'_> {
             TrayMetric::Cpu => format!("CPU {:.0}%", self.cpu_percent),
             TrayMetric::Memory => format!("Mem {:.0}%", self.memory_percent),
             TrayMetric::Network => format!(
-                "Net ↓ {} ↑ {}",
-                uninformer_model::format_rate(self.net_rx_bps),
-                uninformer_model::format_rate(self.net_tx_bps)
+                "N {}/{}",
+                short_rate(self.net_rx_bps),
+                short_rate(self.net_tx_bps)
             ),
             TrayMetric::Disk => format!(
                 "Disk R {} W {}",
@@ -366,6 +378,7 @@ mod platform {
                     .with_menu_on_left_click(true)
                     .build()
                     .ok()?;
+                let _ = icon.set_visible(true);
                 entries.push(Entry {
                     metric,
                     icon,

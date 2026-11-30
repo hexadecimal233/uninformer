@@ -352,6 +352,14 @@ impl Default for SystemSnapshot {
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryData {
+    /// One monotonic timestamp per main-system sample. Parallel to `cpu`,
+    /// `mem`, `disk_*`, `net_*`, `gpu`, and `per_core*`.
+    pub stamps: Vec<Instant>,
+    pub sensor_stamps: std::collections::HashMap<String, Vec<Instant>>,
+    pub npu_power_stamps: std::collections::HashMap<String, Vec<Instant>>,
+    pub npu_util_stamps: std::collections::HashMap<String, Vec<Instant>>,
+    pub gpu_power_stamps: std::collections::HashMap<String, Vec<Instant>>,
+    pub gpu_temp_stamps: std::collections::HashMap<String, Vec<Instant>>,
     pub cpu: Vec<f32>,
     pub cpu_user: Vec<f32>,
     pub cpu_system: Vec<f32>,
@@ -372,6 +380,56 @@ pub struct HistoryData {
     pub npu_power: std::collections::HashMap<String, Vec<f32>>,
     pub gpu_power: std::collections::HashMap<String, Vec<f32>>,
     pub gpu_temp: std::collections::HashMap<String, Vec<f32>>,
+}
+
+/// Gap threshold for a timestamped series: twice the median sample period,
+/// with a 3 s floor so a 1 s domain is not broken by one late tick.
+pub fn gap_threshold(times: &[Instant]) -> std::time::Duration {
+    if times.len() < 3 {
+        return std::time::Duration::from_secs(3);
+    }
+    let mut deltas: Vec<std::time::Duration> = times
+        .windows(2)
+        .filter_map(|pair| pair[1].checked_duration_since(pair[0]))
+        .collect();
+    if deltas.is_empty() {
+        return std::time::Duration::from_secs(3);
+    }
+    deltas.sort();
+    let median = deltas[deltas.len() / 2];
+    (median * 2).max(std::time::Duration::from_secs(3))
+}
+
+/// Contiguous timestamp ranges, split wherever the next sample is later than
+/// the gap threshold. Rendering must not interpolate across these ranges.
+pub fn series_segments(times: &[Instant]) -> Vec<(usize, usize)> {
+    if times.len() < 2 {
+        return Vec::new();
+    }
+    let gap = gap_threshold(times);
+    let mut segments = Vec::new();
+    let mut start = 0;
+    for index in 1..times.len() {
+        if times[index].saturating_duration_since(times[index - 1]) > gap {
+            if index - start >= 2 {
+                segments.push((start, index));
+            }
+            start = index;
+        }
+    }
+    if times.len() - start >= 2 {
+        segments.push((start, times.len()));
+    }
+    segments
+}
+
+/// Keep the timestamps that line up with the last `len` values.
+pub fn last_times(times: impl IntoIterator<Item = Instant>, len: usize) -> Vec<Instant> {
+    let mut values: Vec<Instant> = times.into_iter().collect();
+    if values.len() > len {
+        values.drain(0..values.len() - len);
+    }
+    values
 }
 
 #[derive(Clone, Debug)]
@@ -914,4 +972,37 @@ pub fn format_time_secs(secs: u64) -> String {
         (secs % 3_600) / 60,
         secs % 60
     )
+}
+
+#[cfg(test)]
+mod history_time_tests {
+    use super::{gap_threshold, last_times, series_segments};
+    use std::time::{Duration, Instant};
+
+    fn at(base: Instant, seconds: u64) -> Instant {
+        base + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_gap_breaks_the_series_instead_of_interpolating() {
+        let base = Instant::now();
+        let times = vec![at(base, 0), at(base, 1), at(base, 2), at(base, 30), at(base, 31)];
+        assert_eq!(series_segments(&times), vec![(0, 3), (3, 5)]);
+    }
+
+    #[test]
+    fn a_stalled_domain_freezes_at_its_last_timestamp() {
+        let base = Instant::now();
+        let times = vec![at(base, 0), at(base, 1), at(base, 2)];
+        assert_eq!(series_segments(&times), vec![(0, 3)]);
+        assert_eq!(*times.last().unwrap(), at(base, 2));
+        assert!(gap_threshold(&times) >= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn timestamps_stay_aligned_to_the_last_values() {
+        let base = Instant::now();
+        let stamps = vec![at(base, 0), at(base, 1), at(base, 2), at(base, 3)];
+        assert_eq!(last_times(stamps, 2), vec![at(base, 2), at(base, 3)]);
+    }
 }
