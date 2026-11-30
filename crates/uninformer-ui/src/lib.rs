@@ -1230,7 +1230,7 @@ impl Shell {
             .child(
                 Button::new("refresh")
                     .label("Refresh")
-                    .icon(IconName::RefreshCw)
+                    .icon(Icon::new(IconName::RefreshCw).size(px(15.0)))
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| this.poll(cx))),
@@ -1244,11 +1244,19 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
             )
             .child(
-                Button::new("monitor")
-                    .label("System Monitor")
-                    .icon(IconName::Activity)
-                    .compact()
-                    .ghost()
+                div()
+                    .id("monitor")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .h_full()
+                    .text_color(cx.theme().colors.foreground)
+                    .rounded(px(4.0))
+                    .hover(|this| this.bg(cx.theme().colors.accent.opacity(0.18)))
+                    .child(Icon::new(IconName::Settings).size(px(15.0)).text_color(cx.theme().colors.foreground))
+                    .child("System Monitor")
                     .on_click(cx.listener(|this, _, _, cx| this.open_monitor(cx))),
             )
             .child(
@@ -1276,7 +1284,7 @@ impl Shell {
             .child(
                 Button::new("tree-mode")
                     .label(if self.tree_mode { "Tree mode" } else { "List mode" })
-                    .icon(if self.tree_mode { IconName::ListTree } else { IconName::List })
+                    .icon(Icon::new(IconName::ChevronDown).size(px(15.0)))
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1289,7 +1297,7 @@ impl Shell {
             .child(
                 Button::new("columns")
                     .label("Columns")
-                    .icon(IconName::Columns3)
+                    .icon(Icon::new(IconName::PanelLeft).size(px(15.0)))
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1313,7 +1321,7 @@ impl Shell {
             .child(
                 Button::new("rules")
                     .label("Rules")
-                    .icon(IconName::ListTree)
+                    .icon(Icon::new(IconName::Settings).size(px(15.0)))
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3616,10 +3624,10 @@ fn signature_sort(record: &ProcessRecord) -> (bool, String) {
 fn ui_action_icon(id: &str) -> IconName {
     match id {
         "service-start" => IconName::Play,
-        "service-stop" => IconName::Square,
+        "service-stop" => IconName::Pause,
         "service-restart" => IconName::RefreshCw,
-        "service-load" => IconName::Download,
-        "service-unload" => IconName::Upload,
+        "service-load" => IconName::ChevronDown,
+        "service-unload" => IconName::ChevronDown,
         "kill" | "force-kill" => IconName::X,
         "suspend" => IconName::Pause,
         "resume" => IconName::Play,
@@ -3630,13 +3638,13 @@ fn ui_action_icon(id: &str) -> IconName {
         "qos" => IconName::Gauge,
         "inspect" => IconName::Search,
         "view-tree" => IconName::ListTree,
-        "view-peek" => IconName::PanelBottom,
+        "view-peek" => IconName::ChevronDown,
         "view-settings" => IconName::Settings,
-        "view-expand" => IconName::ChevronsDown,
-        "view-collapse" => IconName::ChevronsUp,
+        "view-expand" => IconName::ChevronDown,
+        "view-collapse" => IconName::ChevronDown,
         "view-columns" => IconName::Columns3,
         "view-fit" => IconName::Maximize,
-        _ => IconName::Circle,
+        _ => IconName::Search,
     }
 }
 
