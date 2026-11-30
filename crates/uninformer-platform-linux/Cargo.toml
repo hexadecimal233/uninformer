@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+nvml = ["dep:nvml-wrapper"]
+udev = ["dep:udev"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 uninformer-model.workspace = true
 uninformer-platform.workspace = true
 libc.workspace = true
-
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+nvml-wrapper = { version = "0.13", optional = true }
+udev = { version = "0.9", optional = true }
