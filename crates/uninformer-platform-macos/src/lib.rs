@@ -770,6 +770,9 @@ pub struct MacProcessSource {
     logical_cpus: f64,
     tty_cache: HashMap<u32, String>,
     tty_refresh: Instant,
+    arch_cache: HashMap<String, Option<i32>>,
+    fd_buffer: Vec<ProcFdInfo>,
+    fd_cache: HashMap<ProcessKey, (Instant, u32, u32)>,
 }
 
 impl MacProcessSource {
@@ -801,6 +804,9 @@ impl MacProcessSource {
             logical_cpus: sysctl_i32(b"hw.logicalcpu").unwrap_or(1).max(1) as f64,
             tty_cache: HashMap::new(),
             tty_refresh: Instant::now() - std::time::Duration::from_secs(60),
+            arch_cache: HashMap::new(),
+            fd_buffer: Vec::new(),
+            fd_cache: HashMap::new(),
         }
     }
 
@@ -837,7 +843,7 @@ impl MacProcessSource {
         FieldState::Unavailable("Signature check in progress".to_string())
     }
 
-    fn arch(&self, pid: i32, exe: &FieldState<String>) -> FieldState<ArchInfo> {
+    fn arch(&mut self, pid: i32, exe: &FieldState<String>) -> FieldState<ArchInfo> {
         let mut info = ProcArchInfo::default();
         let size = std::mem::size_of::<ProcArchInfo>() as i32;
         let result = unsafe {
@@ -853,7 +859,14 @@ impl MacProcessSource {
             return FieldState::Value(arch_info(info.p_cputype, self.host_cpu_type, None));
         }
         if let FieldState::Value(path) = exe {
-            if let Some(cputype) = macho_cputype(path) {
+            let cputype = if let Some(cached) = self.arch_cache.get(path) {
+                *cached
+            } else {
+                let value = macho_cputype(path);
+                self.arch_cache.insert(path.clone(), value);
+                value
+            };
+            if let Some(cputype) = cputype {
                 return FieldState::Value(arch_info(
                     cputype,
                     self.host_cpu_type,
@@ -883,6 +896,7 @@ impl ProcessSource for MacProcessSource {
         let mut rows = Vec::with_capacity(pids.len());
         let mut next_previous = HashMap::with_capacity(pids.len());
 
+
         for pid in pids {
             let mut bsd = ProcBsdInfo::default();
             let bsd_size = std::mem::size_of::<ProcBsdInfo>() as i32;
@@ -895,9 +909,18 @@ impl ProcessSource for MacProcessSource {
                     bsd_size,
                 )
             };
-            if bsd_result != bsd_size {
-                continue;
+            let bsd = if bsd_result == bsd_size { Some(bsd) } else { None };
+            let mut ps_row = None;
+            if bsd.is_none() {
+                ps_row = kinfo_row(pid);
             }
+            let uid = bsd.map(|b| b.pbi_uid).or(ps_row.as_ref().map(|p| p.uid)).unwrap_or(u32::MAX);
+            let gid = bsd.map(|b| b.pbi_gid).or(ps_row.as_ref().map(|p| p.gid)).unwrap_or(u32::MAX);
+            let ppid = bsd.map(|b| b.pbi_ppid).or(ps_row.as_ref().map(|p| p.ppid)).unwrap_or(0);
+            let pgid = bsd.map(|b| b.pbi_pgid).or(ps_row.as_ref().map(|p| p.pgid)).unwrap_or(0);
+            let status = bsd.map(|b| b.pbi_status).or(ps_row.as_ref().map(|p| p.status)).unwrap_or(0);
+            let start_secs = bsd.map(|b| b.pbi_start_tvsec).or(ps_row.as_ref().map(|p| p.start)).unwrap_or(0);
+            let tty_dev = bsd.map(|b| b.e_tdev).or(ps_row.as_ref().map(|p| p.tty)).unwrap_or(u32::MAX);
 
             let mut task = ProcTaskInfo::default();
             let task_size = std::mem::size_of::<ProcTaskInfo>() as i32;
@@ -932,10 +955,11 @@ impl ProcessSource for MacProcessSource {
 
             let key = ProcessKey {
                 pid: pid as u32,
-                start: bsd.pbi_start_tvsec,
+                start: start_secs,
             };
-            let name = c_array_to_string(&bsd.pbi_name)
-                .or_else(|| c_array_to_string(&bsd.pbi_comm))
+            let name = bsd
+                .and_then(|b| c_array_to_string(&b.pbi_name).or_else(|| c_array_to_string(&b.pbi_comm)))
+                .or_else(|| ps_row.as_ref().map(|p| p.name.clone()))
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| format!("pid {pid}"));
 
@@ -991,7 +1015,7 @@ impl ProcessSource for MacProcessSource {
                 // is a real zero and must not be replaced by the lifetime mean.
                 let age = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs().saturating_sub(bsd.pbi_start_tvsec))
+                    .map(|duration| duration.as_secs().saturating_sub(start_secs))
                     .unwrap_or(0)
                     .max(1);
                 let average = (cpu_ns as f64 / 1_000_000_000.0 / age as f64 * 100.0) as f32;
@@ -1062,21 +1086,35 @@ impl ProcessSource for MacProcessSource {
                 .unwrap_or_else(|| {
                     FieldState::Unavailable("Executable metadata is not readable".into())
                 });
-            let (handles, ports) = match process_fd_counts(pid) {
-                Ok((handles, ports)) => (FieldState::Value(handles), FieldState::Value(ports)),
-                Err(reason) => (
-                    FieldState::Unavailable(reason.clone()),
-                    FieldState::Unavailable(reason),
+            let cached_fds = self
+                .fd_cache
+                .get(&key)
+                .filter(|(at, _, _)| now.duration_since(*at) < std::time::Duration::from_secs(5))
+                .map(|(_, handles, ports)| (*handles, *ports));
+            let (handles, ports) = match cached_fds {
+                Some((handles, ports)) => (
+                    FieldState::Value(handles),
+                    FieldState::Value(ports),
                 ),
+                None => match process_fd_counts(pid, &mut self.fd_buffer) {
+                    Ok((handles, ports)) => {
+                        self.fd_cache.insert(key, (now, handles, ports));
+                        (FieldState::Value(handles), FieldState::Value(ports))
+                    }
+                    Err(reason) => (
+                        FieldState::Unavailable(reason.clone()),
+                        FieldState::Unavailable(reason),
+                    ),
+                },
             };
 
             rows.push(ProcessRecord {
                 key,
-                ppid: bsd.pbi_ppid,
+                ppid,
                 ppid_valid: false,
-                pgid: bsd.pbi_pgid,
+                pgid,
                 session: unsafe { libc::getsid(pid) }.max(0) as u32,
-                tty: self.tty(bsd.e_tdev),
+                tty: self.tty(tty_dev),
                 name,
                 exe,
                 cmdline,
@@ -1084,10 +1122,10 @@ impl ProcessSource for MacProcessSource {
                 bundle_id,
                 launchd_label,
                 systemd_unit: FieldState::Unavailable("systemd is not used on macOS".to_string()),
-                user: self.user_name(bsd.pbi_uid),
-                uid: bsd.pbi_uid,
-                gid: bsd.pbi_gid,
-                state: process_state(bsd.pbi_status),
+                user: self.user_name(uid),
+                uid,
+                gid,
+                state: process_state(status),
                 cpu_percent,
                 cpu_per_core_percent,
                 cpu_unavailable,
@@ -1138,7 +1176,7 @@ impl ProcessSource for MacProcessSource {
                     .unwrap_or_else(|| FieldState::Unavailable("No signing team identifier".into())),
                 file_modified_secs: file_modified,
                 file_size,
-                elevated: FieldState::Value(bsd.pbi_uid == 0),
+                elevated: FieldState::Value(uid == 0),
                 mitigations: FieldState::Unavailable(
                     "Hardened runtime and entitlement flags are not summarized on macOS".into(),
                 ),
@@ -1166,7 +1204,7 @@ impl ProcessSource for MacProcessSource {
                 priority: task
                     .map(|t| FieldState::Value(t.pti_priority))
                     .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
-                nice: FieldState::Value(bsd.pbi_nice),
+                nice: FieldState::Value(bsd.map(|b| b.pbi_nice).unwrap_or(0)),
                 qos: task
                     .map(|t| FieldState::Value(mac_policy_label(t.pti_policy).to_string()))
                     .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
@@ -1198,7 +1236,7 @@ impl ProcessSource for MacProcessSource {
                 ),
                 signature,
                 arch,
-                start_time_secs: bsd.pbi_start_tvsec,
+                start_time_secs: start_secs,
             });
         }
 
@@ -1917,6 +1955,71 @@ fn rate_pair(
     rates
 }
 
+#[derive(Clone)]
+struct PsRow {
+    ppid: u32,
+    pgid: u32,
+    uid: u32,
+    gid: u32,
+    status: u32,
+    tty: u32,
+    start: u64,
+    name: String,
+}
+
+/// Fallback for PIDs whose proc_pidinfo BSD info is denied (root and other
+/// users). Reads `struct kinfo_proc` from sysctl with the verified Darwin
+/// offsets: uid 420, ruid 392, rgid 400, ppid 560, pgid 564, status 36,
+/// starttime 0, comm 243.
+fn kinfo_row(pid: i32) -> Option<PsRow> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut buffer = [0u8; 648];
+    let mut size = buffer.len();
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || size < 600 {
+        return None;
+    }
+    let u32_at = |offset: usize| {
+        let bytes: [u8; 4] = buffer[offset..offset + 4].try_into().unwrap_or([0; 4]);
+        u32::from_le_bytes(bytes)
+    };
+    let i32_at = |offset: usize| {
+        let bytes: [u8; 4] = buffer[offset..offset + 4].try_into().unwrap_or([0; 4]);
+        i32::from_le_bytes(bytes)
+    };
+    let i64_at = |offset: usize| {
+        let bytes: [u8; 8] = buffer[offset..offset + 8].try_into().unwrap_or([0; 8]);
+        i64::from_le_bytes(bytes)
+    };
+    let comm = String::from_utf8_lossy(&buffer[243..259])
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    Some(PsRow {
+        ppid: i32_at(560).max(0) as u32,
+        pgid: i32_at(564).max(0) as u32,
+        uid: u32_at(420),
+        gid: u32_at(400),
+        status: buffer[36] as u32,
+        tty: u32::MAX,
+        start: i64_at(0).max(0) as u64,
+        name: if comm.is_empty() {
+            format!("pid {pid}")
+        } else {
+            comm
+        },
+    })
+}
+
 fn list_pids() -> Vec<i32> {
     let mut buffer = vec![0i32; 8192];
     let bytes = unsafe {
@@ -2158,8 +2261,28 @@ fn list_fds(pid: i32) -> Result<Vec<ProcFdInfo>, String> {
     Ok(buffer)
 }
 
-fn process_fd_counts(pid: i32) -> Result<(u32, u32), String> {
-    let fds = list_fds(pid)?;
+fn list_fds_into(pid: i32, buffer: &mut Vec<ProcFdInfo>) -> Result<&[ProcFdInfo], String> {
+    buffer.clear();
+    buffer.resize(4096, ProcFdInfo::default());
+    let bytes = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTFDS,
+            0,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            (buffer.len() * std::mem::size_of::<ProcFdInfo>()) as i32,
+        )
+    };
+    if bytes <= 0 {
+        return Err("File descriptors are not readable for this process".to_string());
+    }
+    let count = (bytes as usize / std::mem::size_of::<ProcFdInfo>()).min(buffer.len());
+    buffer.truncate(count);
+    Ok(buffer)
+}
+
+fn process_fd_counts(pid: i32, buffer: &mut Vec<ProcFdInfo>) -> Result<(u32, u32), String> {
+    let fds = list_fds_into(pid, buffer)?;
     let sockets = fds
         .iter()
         .filter(|fd| fd.proc_fdtype == PROC_FDTYPE_SOCKET)
@@ -5057,6 +5180,45 @@ mod live_monitoring_tests {
         assert!(
             device.utilization_percent.value().is_none(),
             "ANE utilization must not be invented"
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_process_tests {
+    use super::MacProcessSource;
+    use uninformer_platform::ProcessSource;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn enumeration_includes_root_and_system_users() {
+        let mut source = MacProcessSource::new();
+        let now = Instant::now();
+        let _ = source.sample(now);
+        std::thread::sleep(Duration::from_millis(1200));
+        let rows = source.sample(Instant::now());
+        assert!(rows.len() > 100, "process table should not be user-filtered: {}", rows.len());
+
+        let launchd = rows
+            .iter()
+            .find(|row| row.key.pid == 1)
+            .expect("launchd PID 1 must be present even when proc_pidinfo is denied");
+        assert_eq!(launchd.uid, 0, "launchd must be root");
+        assert_eq!(launchd.user, "root", "launchd user must resolve to root");
+
+        let me = unsafe { libc::geteuid() };
+        let mine = rows
+            .iter()
+            .find(|row| row.key.pid == std::process::id())
+            .expect("the current process must be present");
+        assert_eq!(mine.uid, me);
+        assert!(
+            rows.iter().any(|row| row.uid != me),
+            "at least one non-current-user process must be visible"
+        );
+        assert!(
+            rows.iter().any(|row| row.uid == 88 || row.uid == 89 || row.uid == 0),
+            "system daemons (root/_windowserver/_spotlight) must not be dropped"
         );
     }
 }

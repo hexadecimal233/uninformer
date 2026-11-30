@@ -294,6 +294,22 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         rows,
                     };
                     table.finalize_tree();
+                    if std::env::var_os("UNINFORMER_CPU_DIAG").is_some() {
+                        let sum: f32 = table.rows.iter().map(|row| row.cpu_percent).sum();
+                        let hidden = table.rows.iter().filter(|row| row.cpu_unavailable.is_some()).count();
+                        let sys = process_stores.system.load().sample.cpu_percent;
+                        eprintln!(
+                            "cpu-diag rows={} sum={sum:.2} system={sys:.2} unavailable={hidden} cores={:.0}",
+                            table.rows.len(), cores
+                        );
+                        for pid in [1u32, 619, 927, 9863] {
+                            if let Some(row) = table.rows.iter().find(|row| row.key.pid == pid) {
+                                eprintln!("uid-diag pid={pid} user={} uid={} name={}", row.user, row.uid, row.name);
+                            } else {
+                                eprintln!("uid-diag pid={pid} MISSING");
+                            }
+                        }
+                    }
                     process_stores.processes.store(Arc::new(table));
                     process_stores.ticker.send(Tick {
                         domain: Domain::Processes,

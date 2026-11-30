@@ -105,6 +105,50 @@ pub fn run(handle: SamplerHandle) -> anyhow::Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleIntensity {
+    Subtle,
+    Normal,
+    Strong,
+}
+
+impl RuleIntensity {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Subtle => "Subtle",
+            Self::Normal => "Normal",
+            Self::Strong => "Strong",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Subtle => "subtle",
+            Self::Normal => "normal",
+            Self::Strong => "strong",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "subtle" => Self::Subtle,
+            "strong" => Self::Strong,
+            _ => Self::Normal,
+        }
+    }
+
+    fn alpha(self, dark: bool) -> f32 {
+        match (self, dark) {
+            (Self::Subtle, true) => 0.18,
+            (Self::Normal, true) => 0.23,
+            (Self::Strong, true) => 0.28,
+            (Self::Subtle, false) => 0.22,
+            (Self::Normal, false) => 0.26,
+            (Self::Strong, false) => 0.30,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tone {
     Normal,
     Muted,
@@ -157,8 +201,8 @@ impl UiCell {
             FieldState::Unavailable(reason) => Self {
                 text: String::new(),
                 tone: Tone::Muted,
-                spark: None,
-                tooltip: Some(reason.clone()),
+                    spark: None,
+                    tooltip: Some(reason.clone()),
             },
         }
     }
@@ -166,6 +210,7 @@ impl UiCell {
     fn formatted_bytes(self) -> Self {
         match self.tooltip.clone() {
             Some(reason) => Self {
+                spark: None,
                 tooltip: Some(reason),
                 ..self
             },
@@ -183,6 +228,7 @@ impl UiCell {
     fn formatted_rate(self) -> Self {
         match self.tooltip.clone() {
             Some(reason) => Self {
+                spark: None,
                 tooltip: Some(reason),
                 ..self
             },
@@ -200,6 +246,7 @@ impl UiCell {
     fn formatted_percent(self) -> Self {
         match self.tooltip.clone() {
             Some(reason) => Self {
+                spark: None,
                 tooltip: Some(reason),
                 ..self
             },
@@ -217,6 +264,7 @@ impl UiCell {
     fn formatted_energy(self) -> Self {
         match self.tooltip.clone() {
             Some(reason) => Self {
+                spark: None,
                 tooltip: Some(reason),
                 ..self
             },
@@ -296,14 +344,6 @@ struct HoverTip {
 }
 
 #[derive(Clone)]
-struct SparkHover {
-    value: f32,
-    age: usize,
-    x: f32,
-    y: f32,
-}
-
-#[derive(Clone)]
 struct ContextMenuState {
     target: RowTarget,
     x: f32,
@@ -370,6 +410,8 @@ struct UiSettings {
     decimal_units: bool,
     density: String,
     font_size: u32,
+    process_cpu_graph: bool,
+    rule_intensity: RuleIntensity,
     peek_visible: bool,
     peek_height: f32,
     details_summary_height: f32,
@@ -405,6 +447,8 @@ impl Default for UiSettings {
             decimal_units: false,
             density: "normal".to_string(),
             font_size: 12,
+            process_cpu_graph: false,
+            rule_intensity: RuleIntensity::Normal,
             peek_visible: false,
             peek_height: 190.0,
             details_summary_height: 132.0,
@@ -670,6 +714,11 @@ fn save_settings(settings: &UiSettings) {
     ));
     contents.push_str(&format!("density={}\n", settings.density));
     contents.push_str(&format!("font_size={}\n", settings.font_size));
+    contents.push_str(&format!("rule_intensity={}\n", settings.rule_intensity.key()));
+    contents.push_str(&format!(
+        "process_cpu_graph={}\n",
+        if settings.process_cpu_graph { "true" } else { "false" }
+    ));
     contents.push_str(&format!(
         "peek_visible={}\n",
         if settings.peek_visible { "true" } else { "false" }
@@ -762,14 +811,13 @@ struct Shell {
     last_click: Option<(String, Instant)>,
     context: Option<ContextMenuState>,
     hover_tip: Option<HoverTip>,
-    spark_hover: Option<SparkHover>,
-    spark_history: HashMap<ProcessKey, VecDeque<f32>>,
-    spark_origins: HashMap<ProcessKey, Rc<Cell<(f32, f32, f32, f32)>>>,
     seen: HashSet<ProcessKey>,
     new_keys: HashSet<ProcessKey>,
     previous_processes: HashSet<ProcessKey>,
     exited_count: usize,
     rules: Vec<RuleState>,
+    rule_intensity: RuleIntensity,
+    spark_history: HashMap<ProcessKey, VecDeque<f32>>,
     rules_open: bool,
     settings_open: bool,
     run_open: bool,
@@ -872,16 +920,11 @@ impl Shell {
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(Duration::from_millis(500))
                     .await;
                 if this.update(&mut *cx, |this, cx| this.poll(cx)).is_err() {
                     break;
                 }
-                let _ = cx.update(|window, cx| {
-                    window.refresh();
-                    let clear = window.draw(cx);
-                    clear.clear(cx);
-                });
             }
         });
 
@@ -917,14 +960,13 @@ impl Shell {
             last_click: None,
             context: None,
             hover_tip: None,
-            spark_hover: None,
-            spark_history: HashMap::new(),
-            spark_origins: HashMap::new(),
             seen,
             new_keys: HashSet::new(),
             previous_processes: process_table.rows.iter().map(|row| row.key).collect(),
             exited_count: 0,
             rules: default_rules(),
+            rule_intensity: initial_settings.rule_intensity,
+            spark_history: HashMap::new(),
             rules_open: false,
             settings_open: false,
             run_open: false,
@@ -948,6 +990,7 @@ impl Shell {
         }
         match std::env::var("UNINFORMER_DEMO_PANEL").ok().as_deref() {
             Some("columns") => shell.columns_open = true,
+            Some("rules") => shell.rules_open = true,
             Some("details") => {
                 if let Some(row) = shell.stores.processes.load().rows.first() {
                     shell.open_details(row.key, cx);
@@ -968,10 +1011,6 @@ impl Shell {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
-        while self.tick_rx.try_recv().is_ok() {
-            dirty = true;
-        }
-
         let process_table = self.stores.processes.load_full();
         if process_table.generation != self.last_process_generation {
             self.last_process_generation = process_table.generation;
@@ -992,8 +1031,6 @@ impl Shell {
                     self.seen.insert(*key);
                 }
                 self.previous_processes = current;
-                let caps = self.stores.caps.load_full();
-                self.process.set_table((*process_table).clone(), caps);
                 for row in &process_table.rows {
                     let history = self.spark_history.entry(row.key).or_default();
                     history.push_back(row.cpu_percent);
@@ -1002,6 +1039,8 @@ impl Shell {
                     }
                 }
                 self.spark_history.retain(|key, _| process_table.find(*key).is_some());
+                let caps = self.stores.caps.load_full();
+                self.process.set_table((*process_table).clone(), caps);
                 if self.active.is_none() {
                     self.active = self
                         .process
@@ -1013,12 +1052,14 @@ impl Shell {
         }
 
         let system = self.stores.system.load_full();
-        if system.generation != self.last_system_generation {
+        let system_changed = system.generation != self.last_system_generation;
+        if system_changed {
             self.last_system_generation = system.generation;
             dirty = true;
         }
         let history = self.stores.history.load_full();
-        if let Some(tray) = self.tray.as_mut() {
+        if system_changed {
+            if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(self.paused);
             let mem = if system.sample.mem_total > 0 {
                 system.sample.mem_used as f32 / system.sample.mem_total as f32 * 100.0
@@ -1062,6 +1103,7 @@ impl Shell {
                 disk_history: &history.disk_read,
                 gpu_history: &history.gpu,
             });
+            }
         }
 
         let commands: Vec<TrayCommand> = self
@@ -1334,7 +1376,11 @@ impl Shell {
                 div()
                     .text_size(px(12.0))
                     .text_color(cx.theme().colors.muted_foreground)
-                    .child(self.stores.helper.load_full().state.chip()),
+                    .child(helper_badge(
+                        self.stores.helper.load_full().state,
+                        cx.theme().is_dark(),
+                        true,
+                    )),
             )
             .child(
                 Input::new(&self.input)
@@ -1448,7 +1494,11 @@ impl Shell {
             .flex_shrink_0()
             .children(notice)
             .child(div().child(if self.paused { "PAUSED" } else { "LIVE" }))
-            .child(div().child(self.stores.helper.load_full().state.chip()));
+            .child(helper_badge(
+                self.stores.helper.load_full().state,
+                cx.theme().is_dark(),
+                true,
+            ));
         div()
             .flex()
             .flex_row()
@@ -1572,13 +1622,11 @@ impl Shell {
             .text_color(theme.foreground)
             .when(selected || active, |this| this.bg(theme.table_active))
             .when_some(row_tone.filter(|_| !selected && !active), |this, tone| {
-                this.bg(match tone {
-                    Tone::Success => theme.success.opacity(0.12),
-                    Tone::Warning => theme.warning.opacity(0.12),
-                    Tone::Danger => theme.danger.opacity(0.12),
-                    Tone::Accent => theme.accent.opacity(0.12),
-                    Tone::Muted | Tone::Normal => theme.table_even,
-                })
+                let dark = cx.theme().is_dark();
+                let color = rule_color(tone, dark);
+                this.bg(color.opacity(self.rule_intensity.alpha(dark)))
+                    .border_l_3()
+                    .border_color(color)
             })
             .when(!selected && !active && row_tone.is_none() && row.target.id.len() % 2 == 1, |this| {
                 this.bg(theme.table_even)
@@ -1687,14 +1735,44 @@ impl Shell {
                         .child("–"),
                 );
         } else if let Some(values) = &cell.spark {
-            let key = target.process;
-            let spark = self.render_sparkline(key, values, (column.width - 38.0).max(20.0), cx);
-            element = element.child(
-                div()
-                    .text_size(px(12.0))
-                    .child(cell.text.clone()),
-            )
-            .child(spark);
+            let values = values.clone();
+            let last = values.last().copied().unwrap_or(0.0);
+            let max = values.iter().copied().fold(1.0f32, f32::max).max(1.0);
+            let spark = canvas(
+                move |bounds, _window, _cx| (bounds, values.clone(), max),
+                move |_, (bounds, values, max), window, _cx| {
+                    if values.len() < 2 {
+                        return;
+                    }
+                    let left = bounds.origin.x.as_f32();
+                    let top = bounds.origin.y.as_f32();
+                    let width = bounds.size.width.as_f32().max(1.0);
+                    let height = bounds.size.height.as_f32().max(1.0);
+                    let mut path = PathBuilder::stroke(px(1.0));
+                    for (index, value) in values.iter().enumerate() {
+                        let x = left + index as f32 / (values.len() - 1) as f32 * width;
+                        let y = top + height
+                            - (value.clamp(0.0, max) / max) * (height - 1.0)
+                            - 0.5;
+                        if index == 0 {
+                            path.move_to(point(px(x), px(y)));
+                        } else {
+                            path.line_to(point(px(x), px(y)));
+                        }
+                    }
+                    if let Ok(path) = path.build() {
+                        let _ = window.paint_path(path, theme.success);
+                    }
+                },
+            );
+            element = element
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .child(cell.text.clone()),
+                )
+                .child(div().w(px(44.0)).h(px(14.0)).flex_shrink_0().child(spark));
+            let _ = last;
         } else {
             let text = div()
                 .overflow_hidden()
@@ -1727,93 +1805,6 @@ impl Shell {
                     cx.notify();
                 }))
                 .into_any_element();
-        }
-        element.into_any_element()
-    }
-
-    fn render_sparkline(
-        &mut self,
-        key: Option<ProcessKey>,
-        values: &[f32],
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme().colors;
-        let origin = key.and_then(|key| self.spark_origins.get(&key).cloned());
-        let paint_values = values.to_vec();
-        let origin_for_paint = origin.clone();
-        let color = theme.success;
-        let canvas = canvas(
-            move |bounds, _window, _cx| (bounds, paint_values.clone(), origin_for_paint.clone()),
-            move |_, (bounds, values, origin), window, _cx| {
-                if let Some(origin) = origin {
-                    origin.set((
-                        bounds.origin.x.as_f32(),
-                        bounds.origin.y.as_f32(),
-                        bounds.size.width.as_f32(),
-                        bounds.size.height.as_f32(),
-                    ));
-                }
-                if values.len() < 2 {
-                    return;
-                }
-                let max = values.iter().copied().fold(1.0f32, f32::max).max(1.0);
-                let width = bounds.size.width.as_f32().max(1.0);
-                let height = bounds.size.height.as_f32().max(1.0);
-                let left = bounds.origin.x.as_f32();
-                let top = bounds.origin.y.as_f32();
-                let mut path = PathBuilder::stroke(px(1.0));
-                let mut started = false;
-                for (index, value) in values.iter().enumerate() {
-                    let x = left + index as f32 / (values.len() - 1) as f32 * width;
-                    let y = top + height - (value.clamp(0.0, max) / max) * (height - 2.0) - 1.0;
-                    if started {
-                        path.line_to(point(px(x), px(y)));
-                    } else {
-                        path.move_to(point(px(x), px(y)));
-                        started = true;
-                    }
-                }
-                if let Ok(path) = path.build() {
-                    let _ = window.paint_path(path, color);
-                }
-            },
-        );
-        let mut element = div()
-            .w(px(width))
-            .h(px(14.0))
-            .flex_shrink_0()
-            .relative()
-            .child(canvas.size_full());
-        if let Some(key) = key {
-            let origin = self
-                .spark_origins
-                .entry(key)
-                .or_insert_with(|| Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))))
-                .clone();
-            let values = values.to_vec();
-            element = element.on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                let (left, _, width, _) = origin.get();
-                if width <= 0.0 {
-                    return;
-                }
-                let x = event.position.x.as_f32();
-                let relative = ((x - left) / width).clamp(0.0, 1.0);
-                let index = (relative * (values.len().saturating_sub(1)) as f32).round() as usize;
-                if let Some(value) = values.get(index) {
-                    this.spark_hover = Some(SparkHover {
-                        value: *value,
-                        age: values.len().saturating_sub(1).saturating_sub(index),
-                        x: event.position.x.as_f32(),
-                        y: event.position.y.as_f32(),
-                    });
-                    cx.notify();
-                }
-            }))
-            .on_mouse_exit(cx.listener(|this, _, _, cx| {
-                this.spark_hover = None;
-                cx.notify();
-            }));
         }
         element.into_any_element()
     }
@@ -1900,7 +1891,6 @@ impl Shell {
                 self.view_menu_open = false;
                 self.columns_open = false;
                 self.confirm = None;
-                self.spark_hover = None;
                 cx.notify();
             }
             "r" if event.keystroke.modifiers.platform => {
@@ -1965,7 +1955,6 @@ impl Render for Shell {
         let confirm_open = self.confirm.is_some();
         let peek_open = self.peek_open;
         let peek_height = self.peek_height;
-        let spark = self.spark_hover.clone();
         div()
             .size_full()
             .relative()
@@ -2002,15 +1991,6 @@ impl Render for Shell {
             .when(peek_open, |this| this.child(self.peek_pane(cx)))
             .child(status)
             .when_some(context, |this, state| this.child(self.context_menu(state, cx)))
-            .when_some(spark, |this, hover| {
-                this.child(Self::smart_tooltip(
-                    format!("{}s ago · {:.1}%", hover.age, hover.value),
-                    hover.x,
-                    hover.y,
-                    window_dims,
-                    cx.theme().colors,
-                ))
-            })
             .when_some(hover_tip, |this, tip| {
                 this.child(Self::smart_tooltip(
                     tip.text,
@@ -2195,8 +2175,8 @@ fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
             Some(reason) => UiCell {
                 text: "—".to_string(),
                 tone: Tone::Muted,
-                spark: None,
-                tooltip: Some(reason.clone()),
+                    spark: None,
+                    tooltip: Some(reason.clone()),
             },
             None => UiCell::text(record.cpu_label(), Tone::Normal),
         },
@@ -2275,8 +2255,8 @@ fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
                     _ => String::new(),
                 },
                 tone: Tone::Muted,
-                spark: None,
-                tooltip: reason,
+                    spark: None,
+                    tooltip: reason,
             }
         }
         "net-rx" => UiCell::state(&record.net_rx_bps, Tone::Muted).formatted_rate(),
@@ -2435,21 +2415,21 @@ fn build_process_page(shell: &Shell) -> PageData {
                 .cloned()
                 .or_else(|| record.cmdline.value().map(|arguments| arguments.join(" "))),
         };
-        let history = shell
-            .spark_history
-            .get(&record.key)
-            .map(|values| values.iter().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
         let mut cells: Vec<UiCell> = PROCESS_COLUMN_CATALOG
             .iter()
             .map(|column| process_cell(column.id, record, now_secs))
             .collect();
-        if let Some(cpu_index) = PROCESS_COLUMN_CATALOG
-            .iter()
-            .position(|column| column.id == "cpu")
-        {
-            if let Some(cell) = cells.get_mut(cpu_index) {
-                cell.spark = Some(history.clone());
+        if load_settings().process_cpu_graph {
+            if let Some(cpu_index) = PROCESS_COLUMN_CATALOG
+                .iter()
+                .position(|column| column.id == "cpu")
+            {
+                if let Some(cell) = cells.get_mut(cpu_index) {
+                    cell.spark = shell
+                        .spark_history
+                        .get(&record.key)
+                        .map(|values| values.iter().copied().collect());
+                }
             }
         }
         if let Some(sub_index) = column_index("subprocesses") {
@@ -2491,9 +2471,9 @@ fn name_cell(record: &ProcessRecord) -> UiCell {
     let mut text = record.name.clone();
     if let FieldState::Value(arch) = &record.arch {
         if arch.translated {
-            text.push_str(" · ");
+            text.push_str(" (");
             text.push_str(&arch.label);
-            text.push_str(" translated");
+            text.push_str(", translated)");
         }
     }
     let tooltip = record
@@ -2538,12 +2518,14 @@ fn signature_label(record: &ProcessRecord) -> String {
                 .clone()
                 .unwrap_or_else(|| "signed".to_string());
             if let Some(team) = &info.team {
-                label.push_str(" · team ");
+                label.push_str(" (team ");
                 label.push_str(team);
+                label.push(')');
             }
             if let Some(cdhash) = &info.cdhash {
-                label.push_str(" · ");
+                label.push_str(" (");
                 label.push_str(&cdhash.chars().take(16).collect::<String>());
+                label.push(')');
             }
             label
         }
@@ -2566,12 +2548,12 @@ fn signature_cell(record: &ProcessRecord) -> UiCell {
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
-                .join(" · ");
+                .join("\n");
                 UiCell {
                     text: "Signed".to_string(),
                     tone: Tone::Success,
-                    spark: None,
-                    tooltip: (!tooltip.is_empty()).then_some(tooltip),
+                            spark: None,
+                            tooltip: (!tooltip.is_empty()).then_some(tooltip),
                 }
             } else {
                 UiCell::text("unsigned", Tone::Danger)
@@ -2584,6 +2566,21 @@ fn signature_cell(record: &ProcessRecord) -> UiCell {
             tooltip: Some(reason.clone()),
         },
     }
+}
+
+fn rule_color(tone: Tone, dark: bool) -> Hsla {
+    let hex = match (tone, dark) {
+        (Tone::Success, true) => 0x4ade80,
+        (Tone::Success, false) => 0x0b7a3b,
+        (Tone::Warning, true) => 0xfbbf24,
+        (Tone::Warning, false) => 0x9a5b00,
+        (Tone::Danger, true) => 0xf87171,
+        (Tone::Danger, false) => 0xb42318,
+        (Tone::Accent, true) => 0x60a5fa,
+        (Tone::Accent, false) => 0x0b5cad,
+        _ => 0x94a3b8,
+    };
+    gpui_kit::rgb(hex).into()
 }
 
 fn row_rule_tone(shell: &Shell, record: &ProcessRecord) -> Option<Tone> {
@@ -3621,6 +3618,52 @@ fn signature_sort(record: &ProcessRecord) -> (bool, String) {
     }
 }
 
+fn helper_badge(
+    state: uninformer_model::HelperState,
+    dark: bool,
+    compact: bool,
+) -> AnyElement {
+    let (base, text) = match state {
+        uninformer_model::HelperState::NotInstalled
+        | uninformer_model::HelperState::RequiresApproval => {
+            if dark { (0xfbbf24, 0xfde68a) } else { (0xd97706, 0x92400e) }
+        }
+        uninformer_model::HelperState::Connected { .. } => {
+            if dark { (0x4ade80, 0xbbf7d0) } else { (0x16a34a, 0x166534) }
+        }
+        uninformer_model::HelperState::Denied => {
+            if dark { (0xf87171, 0xfecaca) } else { (0xdc2626, 0x991b1b) }
+        }
+        uninformer_model::HelperState::Unsupported => {
+            if dark { (0x94a3b8, 0xe2e8f0) } else { (0x64748b, 0x334155) }
+        }
+    };
+    let base: Hsla = gpui_kit::rgb(base).into();
+    let text: Hsla = gpui_kit::rgb(text).into();
+    let label = if compact {
+        state.label().to_string()
+    } else {
+        format!("Helper: {}", state.label())
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(base.opacity(0.65))
+        .bg(base.opacity(0.20))
+        .text_color(text)
+        .text_size(px(if compact { 11.0 } else { 12.0 }))
+        .font_weight(FontWeight::MEDIUM)
+        .child(Icon::new(IconName::Settings).size(px(13.0)).text_color(text))
+        .child(label)
+        .into_any_element()
+}
+
 fn ui_action_icon(id: &str) -> IconName {
     match id {
         "service-start" => IconName::Play,
@@ -3823,15 +3866,21 @@ impl Shell {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(26.0))
+                    .h(px(32.0))
                     .gap_3()
-                    .child(div().w(px(140.0)).child(rule.label))
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .whitespace_nowrap()
+                            .child(rule.label),
+                    )
                     .child(
                         div()
                             .w(px(70.0))
-                            .h(px(14.0))
+                            .h(px(16.0))
                             .rounded(px(3.0))
-                            .bg(tone_color(rule.tone, theme).opacity(0.35)),
+                            .bg(rule_color(rule.tone, cx.theme().is_dark())
+                                .opacity(self.rule_intensity.alpha(cx.theme().is_dark()))),
                     )
                     .child(div().flex_1())
                     .child(
@@ -3844,6 +3893,77 @@ impl Shell {
                                 }
                                 cx.notify();
                             })),
+                    ),
+            );
+        }
+        list = list.child(section_label("Intensity", theme));
+        list = list.child(radio_row(
+            "rule-intensity",
+            &["Subtle", "Normal", "Strong"],
+            match self.rule_intensity {
+                RuleIntensity::Subtle => 0,
+                RuleIntensity::Normal => 1,
+                RuleIntensity::Strong => 2,
+            },
+            cx,
+            |this, index, cx| {
+                this.rule_intensity = match index {
+                    0 => RuleIntensity::Subtle,
+                    2 => RuleIntensity::Strong,
+                    _ => RuleIntensity::Normal,
+                };
+                update_ui_settings(|settings| settings.rule_intensity = this.rule_intensity);
+                cx.notify();
+            },
+        ));
+        list = list.child(section_label("Preview", theme));
+        let preview_columns = [ColumnSpec {
+            id: "preview",
+            label: "Name",
+            width: 560.0,
+            right: false,
+        }];
+        let preview_rules: Vec<RuleState> = self
+            .rules
+            .iter()
+            .filter(|rule| matches!(rule.id, "new" | "suspended" | "root" | "unsigned"))
+            .cloned()
+            .collect();
+        for rule in &preview_rules {
+            let row = UiRow {
+                target: RowTarget {
+                    id: format!("rule-preview-{}", rule.id),
+                    process: None,
+                    copy: None,
+                },
+                depth: 0,
+                has_children: false,
+                collapsed: false,
+                cells: vec![UiCell::text(
+                    format!("{} row preview", rule.label),
+                    Tone::Normal,
+                )],
+                tone: Some(rule.tone),
+            };
+            let _ = &preview_columns;
+            let dark = cx.theme().is_dark();
+            let color = rule_color(row.tone.unwrap_or(Tone::Muted), dark);
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(px(24.0))
+                    .border_l_3()
+                    .border_color(color)
+                    .bg(color.opacity(self.rule_intensity.alpha(dark)))
+                    .px_3()
+                    .text_size(px(12.0))
+                    .child(
+                        row.cells
+                            .first()
+                            .map(|cell| cell.text.clone())
+                            .unwrap_or_default(),
                     ),
             );
         }
@@ -3928,7 +4048,7 @@ impl Shell {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .whitespace_nowrap()
                                 .child(format!(
-                                    "{}  ·  PID {}",
+                                    "{} (PID {})",
                                     record.name, record.key.pid
                                 )),
                         )
@@ -3939,7 +4059,7 @@ impl Shell {
                         .child(field(
                             "Threads / FDs",
                             format!(
-                                "{} · {}",
+                                "{} threads, {} handles",
                                 record.threads,
                                 field_or_dash(&record.handles)
                             ),
@@ -4129,7 +4249,7 @@ impl Shell {
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(format!("{}  ·  {}", def.label, def.group)),
+                            .child(format!("{} ({})", def.label, def.group)),
                     )
                     .child(
                         Button::new(ElementId::Name(format!("col-up-{}", id_click).into()))
@@ -4200,7 +4320,7 @@ impl Shell {
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(format!("{}  ·  {}", column.label, column.group)),
+                            .child(format!("{} ({})", column.label, column.group)),
                     )
                     .child(
                         Button::new(ElementId::Name(format!("col-show-{}", id).into()))
@@ -4578,7 +4698,7 @@ impl Shell {
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
-                        .child(format!("{} visible · order and widths persist", self.process_columns.visible.len())),
+                        .child(format!("{} columns visible. Order and widths persist.", self.process_columns.visible.len())),
                 );
                 content = content.child(
                     div()
@@ -4711,12 +4831,7 @@ impl Shell {
                         .flex_row()
                         .items_center()
                         .gap_3()
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(state.label()),
-                        )
+                        .child(helper_badge(state, cx.theme().is_dark(), false))
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -4803,7 +4918,11 @@ impl Shell {
                     );
                 }
                 for cap in &helper.capabilities {
-                    let tone = if cap.available { theme.success } else { theme.muted_foreground };
+                    let tone: Hsla = if cap.available {
+                        if cx.theme().is_dark() { gpui_kit::rgb(0x4ade80).into() } else { gpui_kit::rgb(0x166534).into() }
+                    } else if cap.state == "denied" {
+                        if cx.theme().is_dark() { gpui_kit::rgb(0xf87171).into() } else { gpui_kit::rgb(0x991b1b).into() }
+                    } else if cx.theme().is_dark() { gpui_kit::rgb(0xe2e8f0).into() } else { gpui_kit::rgb(0x334155).into() };
                     let mut row = div()
                         .flex()
                         .flex_col()
@@ -4856,7 +4975,7 @@ impl Shell {
                         div()
                             .text_size(px(10.0))
                             .text_color(theme.muted_foreground)
-                            .child(helper.notes.join(" · ")),
+                            .child(helper.notes.join("\n")),
                     );
                 }
             }
@@ -4872,7 +4991,7 @@ impl Shell {
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
-                        .child(format!("{} · {}", caps.helper_label(), caps.helper_detail)),
+                        .child(format!("{}\n{}", caps.helper_label(), caps.helper_detail)),
                 );
                 content = content.child(
                     div()
@@ -5612,7 +5731,7 @@ fn module_value(item: &StatsItem) -> (String, f32) {
         format!("{last:.1}%")
     } else {
         item.subtitle
-            .split('·')
+            .split("\n")
             .next()
             .unwrap_or(&item.subtitle)
             .trim()
@@ -5963,7 +6082,7 @@ fn chart_element_sized<T: ChartHost + 'static>(
                 div()
                     .text_size(px(10.0))
                     .text_color(cx.theme().colors.warning)
-                    .child(format!("stale · last sample {}s ago", age.as_secs())),
+                    .child(format!("stale, last sample {}s ago", age.as_secs())),
             );
         }
     }
@@ -6122,6 +6241,7 @@ struct DetailsView {
     disk_history: Vec<f32>,
     net_history: Vec<f32>,
     last_history: Instant,
+    last_render_generation: u64,
     last_bounds: Option<WindowGeometry>,
     summary_height: f32,
     range_open: bool,
@@ -6179,18 +6299,24 @@ impl DetailsView {
                     .await;
                 if this.update(&mut *cx, |this, cx| {
                     let settings = load_settings();
-                    this.charts.range = settings.details_range;
-                    cx.notify();
+                    let mut dirty = false;
+                    if this.charts.range != settings.details_range {
+                        this.charts.range = settings.details_range;
+                        dirty = true;
+                    }
+                    let generation = this.stores.details.load().generation;
+                    if generation != this.last_render_generation {
+                        this.last_render_generation = generation;
+                        dirty = true;
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
                 })
                 .is_err()
                 {
                     break;
                 }
-                let _ = cx.update(|window, cx| {
-                    window.refresh();
-                    let clear = window.draw(cx);
-                    clear.clear(cx);
-                });
             }
         });
         let mut charts = ChartState::new(settings.details_range);
@@ -6208,6 +6334,7 @@ impl DetailsView {
             last_bounds: None,
             summary_height: settings.details_summary_height,
             range_open: false,
+            last_render_generation: 0,
             _task: task,
         }
     }
@@ -6393,7 +6520,7 @@ impl Render for DetailsView {
                     .text_size(px(12.0))
                     .text_color(theme.muted_foreground)
                     .child(format!(
-                        "PID {} · {} · {}",
+                        "PID {}\n{}\n{}",
                         record.key.pid,
                         record.user,
                         record.state.label()
@@ -6475,17 +6602,17 @@ impl Render for DetailsView {
                     .flex_col()
                     .child(summary_field(
                         "Identity",
-                        format!("PID {} · PPID {} · PGID {}", record.key.pid, record.ppid, record.pgid),
+                        format!("PID {}\nPPID {}\nPGID {}", record.key.pid, record.ppid, record.pgid),
                     ))
                     .child(summary_field(
                         "Session / TTY",
-                        format!("{} · {}", record.session, field_or_dash(&record.tty)),
+                        format!("Session {} ({})", record.session, field_or_dash(&record.tty)),
                     ))
-                    .child(summary_field("User", format!("{} · uid {} · gid {}", record.user, record.uid, record.gid)))
-                    .child(summary_field("CPU / time", format!("{} · {}", record.cpu_label(), format_duration_ns(record.cpu_time_ns))))
+                    .child(summary_field("User", format!("{} (uid {}, gid {})", record.user, record.uid, record.gid)))
+                    .child(summary_field("CPU / time", format!("{} ({})", record.cpu_label(), format_duration_ns(record.cpu_time_ns))))
                     .child(summary_field(
                         "Threads / handles",
-                        format!("{} · {} · ports {}", record.threads, field_or_dash(&record.handles), field_or_dash(&record.ports)),
+                        format!("{} threads, {} handles, {} ports", record.threads, field_or_dash(&record.handles), field_or_dash(&record.ports)),
                     )),
             )
             .child(
@@ -6497,7 +6624,7 @@ impl Render for DetailsView {
                     .child(summary_field(
                         "Memory",
                         format!(
-                            "resident {} · private {} · virtual {} · swap {}",
+                            "resident {}, private {}, virtual {}, swap {}",
                             format_bytes(record.memory_bytes),
                             field_bytes(&record.private_bytes),
                             field_bytes(&record.virtual_bytes),
@@ -6526,7 +6653,7 @@ impl Render for DetailsView {
                     .child(summary_field(
                         "Rates",
                         format!(
-                            "disk {} / {} · net {} / {}",
+                            "disk {} / {}, net {} / {}",
                             format_rate(record.disk_read_bps as f64),
                             format_rate(record.disk_write_bps as f64),
                             field_rate(&record.net_rx_bps),
@@ -7119,6 +7246,7 @@ struct MonitorView {
     focus_handle: FocusHandle,
     last_bounds: Option<WindowGeometry>,
     range_open: bool,
+    last_render_generation: u64,
     _task: Task<()>,
 }
 
@@ -7165,18 +7293,24 @@ impl MonitorView {
                     .await;
                 if this.update(&mut *cx, |this, cx| {
                     let settings = load_settings();
-                    this.charts.range = settings.details_range;
-                    cx.notify();
+                    let mut dirty = false;
+                    if this.charts.range != settings.details_range {
+                        this.charts.range = settings.details_range;
+                        dirty = true;
+                    }
+                    let generation = this.stores.details.load().generation;
+                    if generation != this.last_render_generation {
+                        this.last_render_generation = generation;
+                        dirty = true;
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
                 })
                 .is_err()
                 {
                     break;
                 }
-                let _ = cx.update(|window, cx| {
-                    window.refresh();
-                    let clear = window.draw(cx);
-                    clear.clear(cx);
-                });
             }
         });
         let mut charts = ChartState::new(settings.statistics_range);
@@ -7223,6 +7357,7 @@ impl MonitorView {
             focus_handle,
             last_bounds: None,
             range_open: false,
+            last_render_generation: 0,
             _task: task,
         }
     }
@@ -8573,7 +8708,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         .map(|disk| {
             (
                 format!(
-                    "{} · {}",
+                    "{} ({})",
                     field_or_reason(&disk.mount),
                     disk.device.clone()
                 ),
@@ -8652,7 +8787,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             (
                 format!("{}{}", interface.name, if interface.loopback { " (loopback)" } else { "" }),
                 format!(
-                    "{} · {} down",
+                    "{}, {} down",
                     if interface.up { "up" } else { "down" },
                     format_rate(interface.rx_bps)
                 ),
