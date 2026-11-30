@@ -1655,21 +1655,6 @@ fn read_cpu_node(entry: u32, name: &str) -> CpuNode {
     CpuNode::from_properties(name, &properties)
 }
 
-fn raw_property(value: &CFType) -> Option<RawProp> {
-    if let Some(number) = value.downcast_ref::<CFNumber>() {
-        return CFNumber::as_i64(number).map(RawProp::Integer);
-    }
-    if let Some(data) = value.downcast_ref::<CFData>() {
-        return Some(RawProp::Bytes(
-            unsafe { data.as_bytes_unchecked() }.to_vec(),
-        ));
-    }
-    if let Some(text) = value.downcast_ref::<CFString>() {
-        return Some(RawProp::Text(text.to_string()));
-    }
-    None
-}
-
 /// Convert a CPU-time delta into percent-of-one-core, clamped to one core.
 /// Kept separate from sampling so delta math has a synthetic regression test.
 fn cpu_percent_from_delta(delta_ns: u64, elapsed_secs: f64) -> f32 {
@@ -2998,6 +2983,21 @@ fn property(entry: u32, key: &str) -> Option<CFRetained<CFType>> {
 fn property_string(entry: u32, key: &str) -> Option<String> {
     let value = property(entry, key)?;
     value.downcast_ref::<CFString>().map(ToString::to_string)
+}
+
+fn raw_property(value: &CFType) -> Option<RawProp> {
+    if let Some(number) = value.downcast_ref::<CFNumber>() {
+        return CFNumber::as_i64(number).map(RawProp::Integer);
+    }
+    if let Some(data) = value.downcast_ref::<CFData>() {
+        return Some(RawProp::Bytes(
+            unsafe { data.as_bytes_unchecked() }.to_vec(),
+        ));
+    }
+    if let Some(text) = value.downcast_ref::<CFString>() {
+        return Some(RawProp::Text(text.to_string()));
+    }
+    None
 }
 
 fn cf_number(dictionary: &CFDictionary, key: &str) -> Option<i64> {
