@@ -5494,6 +5494,16 @@ fn service_action(this: &mut Shell, target: &RowTarget, action: &str, cx: &mut C
     };
     this.set_notice(format!("{label}: {action} requested"), Tone::Muted, cx);
     let result = if system {
+        #[cfg(target_os = "linux")]
+        {
+            this.stores.platform.service_action(
+                typed,
+                &label,
+                uninformer_ipc::ServiceScope::System,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         let helper = this.stores.helper.load_full();
         if !helper.can("LaunchdSystem") && !helper.can("ServiceAction") {
             let reason = helper
@@ -5511,6 +5521,7 @@ fn service_action(this: &mut Shell, target: &RowTarget, action: &str, cx: &mut C
             ops.service_action(action, &label, true)
         } else {
             Err("helper is connected but not callable".to_string())
+        }
         }
     } else {
         this.stores.platform.service_action(
