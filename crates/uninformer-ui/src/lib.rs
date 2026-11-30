@@ -5176,12 +5176,19 @@ fn module_value(item: &StatsItem) -> (String, f32) {
         .fold(0.0f32, f32::max)
         .max(1.0);
     let value = if !has_series {
-        item.subtitle
-            .split(' ')
-            .next()
-            .unwrap_or(&item.subtitle)
-            .trim()
-            .to_string()
+        match module_kind(&item.id) {
+            ModuleKind::Thermal
+            | ModuleKind::Battery
+            | ModuleKind::Power
+            | ModuleKind::Npu => item.subtitle.clone(),
+            _ => item
+                .subtitle
+                .split(' ')
+                .next()
+                .unwrap_or(&item.subtitle)
+                .trim()
+                .to_string(),
+        }
     } else if item.percent {
         format!("{:.1}%", last.clamp(0.0, 100.0))
     } else if item.suffix.contains("B/s") {
@@ -6159,7 +6166,7 @@ fn module_subtitle(item: &StatsItem) -> String {
         ModuleKind::Cpu => format!("{value} CPU"),
         ModuleKind::Memory => format!("{value} used"),
         ModuleKind::Gpu => format!("{value} utilized"),
-        ModuleKind::Npu => "Neural Engine".to_string(),
+        ModuleKind::Npu => item.subtitle.clone(),
         ModuleKind::Disk => format!("{value} I/O"),
         ModuleKind::Network => format!("{value} throughput"),
         ModuleKind::Battery => value,
@@ -6779,19 +6786,32 @@ impl MonitorView {
             .overflow_y_scroll();
         for item in items {
             let chart = if item.series.is_empty() {
-                div()
+                let mut tile = div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        item.unavailable
-                            .clone()
-                            .unwrap_or_else(|| "No history available".into()),
-                    )
-                    .into_any_element()
+                    .gap_1()
+                    .px_2();
+                for (label, value) in item.details.iter().take(3) {
+                    let text = value.split('\u{1}').next().unwrap_or(value);
+                    tile = tile.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .text_size(px(11.0))
+                            .child(
+                                div()
+                                    .w(px(130.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(label.clone()),
+                            )
+                            .child(div().flex_1().child(text.to_string())),
+                    );
+                }
+                tile.into_any_element()
             } else {
                 chart_element_sized(
                     self,
@@ -7060,21 +7080,7 @@ impl MonitorView {
             }
             grid.into_any_element()
         } else if active.series.is_empty() {
-            div()
-                .flex_1()
-                .min_h(px(160.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(theme.muted_foreground)
-                .child(
-                    active
-                        .unavailable
-                        .clone()
-                        .unwrap_or_else(|| "No history available".into()),
-                )
-                .into_any_element()
+            div().into_any_element()
         } else {
             chart_element(
                 self,
@@ -7113,8 +7119,10 @@ impl MonitorView {
                         .border_color(theme.border)
                         .child(
                             div()
-                                .w(px(104.0))
+                                .w(px(140.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(10.0))
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
@@ -7543,11 +7551,21 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             .cores
             .map(|cores| format!("{cores} cores"))
             .unwrap_or_else(|| "cores unavailable".to_string());
-        let values = view
-            .npu_history
+        let util_values = history
+            .npu_util
             .get(&device.name)
-            .map(|history| slice_last(&history.iter().copied().collect::<Vec<_>>(), range))
+            .map(|values| slice_last(values, range))
             .unwrap_or_default();
+        let power_values = history
+            .npu_power
+            .get(&device.name)
+            .map(|values| slice_last(values, range))
+            .unwrap_or_default();
+        let (values, npu_percent, npu_suffix) = if !util_values.is_empty() {
+            (util_values, true, "%")
+        } else {
+            (power_values, false, " W")
+        };
         let mut details = vec![
             ("Vendor".into(), device.vendor.clone()),
             ("Cores".into(), cores),
@@ -7568,14 +7586,17 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         items.push(StatsItem {
             id: format!("npu:{}", device.name),
             title: "NPU 0".to_string(),
-            subtitle: device.name.clone(),
+            subtitle: device
+                .cores
+                .map(|cores| format!("{cores} cores"))
+                .unwrap_or_else(|| "Neural Engine".to_string()),
             series: if values.is_empty() {
                 Vec::new()
             } else {
                 vec![ChartSeries { name: "NPU".into(), values, color: palette.npu }]
             },
-            percent: true,
-            suffix: "%",
+            percent: npu_percent,
+            suffix: npu_suffix,
             stacked: false,
             details,
             unavailable: if device.utilization_percent.value().is_none() {
@@ -7698,25 +7719,73 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         unavailable: None,
     });
     let sensors = view.stores.sensors.load_full();
+    let mut thermal_series = Vec::new();
+    for sensor in sensors
+        .sensors
+        .iter()
+        .filter(|sensor| sensor.unit.contains('C') || sensor.unit.contains('°'))
+    {
+        if thermal_series.len() >= 3 {
+            break;
+        }
+        if let Some(values) = history.sensors.get(&sensor.name) {
+            let values = slice_last(values, range);
+            if values.len() >= 2 {
+                thermal_series.push(ChartSeries {
+                    name: sensor.name.clone(),
+                    values,
+                    color: palette.io_write,
+                });
+            }
+        }
+    }
+    let mut thermal_details = Vec::new();
+    for sensor in sensors.sensors.iter().filter(|sensor| {
+        sensor.unit.contains('C') || sensor.unit.contains('°') || sensor.category == "power"
+    }) {
+        let short = sensor
+            .name
+            .trim_start_matches("SMC temperature ")
+            .trim_start_matches("SMC power ")
+            .to_string();
+        thermal_details.push((
+            format!("{short} now"),
+            match sensor.value.value() {
+                Some(value) => format!("{value:.2} {}", sensor.unit),
+                None => format!("Unavailable\u{1}{}", sensor.value.reason().unwrap_or("No value")),
+            },
+        ));
+        thermal_details.push((
+            format!("{short} min"),
+            sensor.min.map(|value| format!("{value:.2} {}", sensor.unit)).unwrap_or_else(|| "Unavailable".into()),
+        ));
+        thermal_details.push((
+            format!("{short} max"),
+            sensor.max.map(|value| format!("{value:.2} {}", sensor.unit)).unwrap_or_else(|| "Unavailable".into()),
+        ));
+        thermal_details.push((
+            format!("{short} acquired"),
+            sensor
+                .acquired_at
+                .map(|at| format!("{}s ago", at.elapsed().as_secs()))
+                .unwrap_or_else(|| "Unavailable".into()),
+        ));
+    }
     items.push(StatsItem {
         id: "thermals".to_string(),
         title: "Thermals".to_string(),
-        subtitle: format!("{} sensors", sensors.sensors.len()),
-        series: Vec::new(),
-        percent: false,
-        suffix: "",
-        stacked: false,
-        details: sensors
+        subtitle: sensors
             .sensors
             .iter()
-            .map(|sensor| {
-                let value = match sensor.value.value() {
-                    Some(value) => format!("{value:.2}"),
-                    None => field_or_reason(&sensor.value),
-                };
-                (sensor.name.clone(), format!("{value} {}", sensor.unit))
-            })
-            .collect(),
+            .find(|sensor| sensor.unit.contains('C') || sensor.unit.contains('°'))
+            .and_then(|sensor| sensor.value.value().copied())
+            .map(|value| format!("{value:.1} °C"))
+            .unwrap_or_else(|| "No temperature sensors".to_string()),
+        series: thermal_series,
+        percent: false,
+        suffix: " °C",
+        stacked: false,
+        details: thermal_details,
         unavailable: None,
     });
     if let Some(percent) = sample.battery_percent {
@@ -7724,7 +7793,14 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             id: "battery".to_string(),
             title: "Battery".to_string(),
             subtitle: format!("{percent}%"),
-            series: Vec::new(),
+            series: {
+                let values = history_slice(&history.power, range);
+                if values.len() >= 2 {
+                    vec![ChartSeries { name: "Charge".into(), values, color: palette.memory }]
+                } else {
+                    Vec::new()
+                }
+            },
             percent: true,
             suffix: "%",
             stacked: false,
@@ -7743,14 +7819,54 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             .battery_percent
             .map(|value| format!("{value}%"))
             .unwrap_or_else(|| "No battery present".into()),
-        series: Vec::new(),
+        series: {
+            let values = history_slice(&history.battery_power, range);
+            if values.len() >= 2 {
+                vec![ChartSeries { name: "System power".into(), values, color: palette.io_read }]
+            } else {
+                Vec::new()
+            }
+        },
         percent: false,
-        suffix: "",
+        suffix: " W",
         stacked: false,
-        details: vec![
-            ("Battery".into(), sample.battery_percent.map(|value| format!("{value}%")).unwrap_or_else(|| "No battery present".into())),
-            ("Charging".into(), sample.battery_charging.map(|value| if value { "Yes" } else { "No" }.to_string()).unwrap_or_else(|| "Unavailable".into())),
-        ],
+        details: {
+            let mut rows = Vec::new();
+            rows.push((
+                "System power".into(),
+                sample
+                    .system_power_watts
+                    .map(|value| format!("{value:.2} W"))
+                    .unwrap_or_else(|| "Unavailable\u{1}SMC PSTR/PPBR/PDTR are not readable".into()),
+            ));
+            for sensor in sensors.sensors.iter().filter(|sensor| {
+                sensor.category == "power"
+                    && (sensor.name.contains("PSTR")
+                        || sensor.name.contains("PPBR")
+                        || sensor.name.contains("PDTR")
+                        || sensor.name.to_lowercase().contains("gpu"))
+            }) {
+                rows.push((
+                    sensor.name.clone(),
+                    match sensor.value.value() {
+                        Some(value) => format!("{value:.2} W"),
+                        None => format!("Unavailable\u{1}{}", sensor.value.reason().unwrap_or("No power value")),
+                    },
+                ));
+            }
+            rows.push((
+                "Battery charge".into(),
+                sample.battery_percent.map(|value| format!("{value}%")).unwrap_or_else(|| "No battery present".into()),
+            ));
+            rows.push((
+                "AC state".into(),
+                sample
+                    .battery_charging
+                    .map(|value| if value { "Charging".to_string() } else { "On battery".to_string() })
+                    .unwrap_or_else(|| "No battery present".into()),
+            ));
+            rows
+        },
         unavailable: None,
     });
     items

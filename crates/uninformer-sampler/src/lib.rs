@@ -219,6 +219,37 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                     if let Some(battery) = sample.battery_percent {
                         push(&mut history.power, battery as f32);
                     }
+                    if let Some(watts) = sample.system_power_watts {
+                        push(&mut history.battery_power, watts);
+                    }
+                    if let Some(charging) = sample.battery_charging {
+                        push(&mut history.ac_state, if charging { 1.0 } else { 0.0 });
+                    }
+                    let sensors = system_stores.sensors.load_full();
+                    for sensor in &sensors.sensors {
+                        if let Some(value) = sensor.value.value().copied() {
+                            let series = history.sensors.entry(sensor.name.clone()).or_default();
+                            push(series, value as f32);
+                        }
+                    }
+                    let npus = system_stores.npus.load_full();
+                    for device in &npus.devices {
+                        if let Some(value) = device.power_watts.value().copied() {
+                            push(history.npu_power.entry(device.name.clone()).or_default(), value);
+                        }
+                        if let Some(value) = device.utilization_percent.value().copied() {
+                            push(history.npu_util.entry(device.name.clone()).or_default(), value);
+                        }
+                    }
+                    let gpus = system_stores.gpus.load_full();
+                    for adapter in &gpus.adapters {
+                        if let Some(value) = adapter.power_watts.value().copied() {
+                            push(history.gpu_power.entry(adapter.name.clone()).or_default(), value);
+                        }
+                        if let Some(value) = adapter.temperature_c.value().copied() {
+                            push(history.gpu_temp.entry(adapter.name.clone()).or_default(), value);
+                        }
+                    }
 
                     generation = generation.wrapping_add(1);
                     system_stores.system.store(Arc::new(SystemSnapshot {

@@ -365,6 +365,13 @@ pub struct HistoryData {
     pub net_tx: Vec<f32>,
     pub gpu: Vec<f32>,
     pub power: Vec<f32>,
+    pub battery_power: Vec<f32>,
+    pub ac_state: Vec<f32>,
+    pub sensors: std::collections::HashMap<String, Vec<f32>>,
+    pub npu_util: std::collections::HashMap<String, Vec<f32>>,
+    pub npu_power: std::collections::HashMap<String, Vec<f32>>,
+    pub gpu_power: std::collections::HashMap<String, Vec<f32>>,
+    pub gpu_temp: std::collections::HashMap<String, Vec<f32>>,
 }
 
 #[derive(Clone, Debug)]
