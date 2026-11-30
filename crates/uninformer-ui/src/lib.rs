@@ -11,6 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::{Theme, ThemeMode, ThemeColor};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::{linear_color_stop, linear_gradient};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -2806,7 +2807,14 @@ fn chart_element<T: ChartHost + 'static>(
                 }
                 fill.close();
                 if let Ok(path) = fill.build() {
-                    let _ = window.paint_path(path, series.color.opacity(0.24));
+                    let _ = window.paint_path(
+                        path,
+                        linear_gradient(
+                            0.0,
+                            linear_color_stop(series.color.opacity(0.30), 0.0),
+                            linear_color_stop(series.color, 1.0),
+                        ),
+                    );
                 }
                 if let Ok(path) = line.build() {
                     let _ = window.paint_path(path, series.color);
@@ -4521,7 +4529,14 @@ fn rail_graph(series: &[ChartSeries], selected: bool) -> AnyElement {
                     fill.line_to(point(px(left + width), px(top + height)));
                     fill.close();
                     if let Ok(path) = fill.build() {
-                        let _ = window.paint_path(path, series.color.opacity(0.18));
+                        let _ = window.paint_path(
+                            path,
+                            linear_gradient(
+                                0.0,
+                                linear_color_stop(series.color.opacity(0.30), 0.0),
+                                linear_color_stop(series.color, 1.0),
+                            ),
+                        );
                     }
                     if let Ok(path) = line.build() {
                         let _ = window.paint_path(path, theme);
