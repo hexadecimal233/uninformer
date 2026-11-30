@@ -305,7 +305,7 @@ struct SectionData {
     id: &'static str,
     title: &'static str,
     columns: Vec<ColumnSpec>,
-    rows: Vec<UiRow>,
+    rows: std::sync::Arc<Vec<UiRow>>,
 }
 
 #[derive(Clone)]
@@ -446,7 +446,7 @@ impl Default for UiSettings {
             statistics_rail_width: 260.0,
             one_graph_per_cpu: false,
             start_page: 0,
-            refresh_ms: 2000,
+            refresh_ms: 3000,
             history_samples: 3600,
             decimal_units: false,
             density: "normal".to_string(),
@@ -624,7 +624,7 @@ fn load_settings() -> UiSettings {
             }
             "one_graph_per_cpu" => settings.one_graph_per_cpu = value.trim() == "true",
             "start_page" => settings.start_page = value.trim().parse().unwrap_or(0).min(2),
-            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(2000).clamp(250, 60_000),
+            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(3000).clamp(250, 60_000),
             "history_samples" => settings.history_samples = value.trim().parse().unwrap_or(3600).clamp(60, 86_400),
             "decimal_units" => settings.decimal_units = value.trim() == "true",
             "density" => settings.density = if value.trim() == "compact" { "compact".into() } else { "normal".into() },
@@ -824,6 +824,8 @@ struct Shell {
     rules: Vec<RuleState>,
     rule_intensity: RuleIntensity,
     spark_history: HashMap<ProcessKey, VecDeque<f32>>,
+    cached_process_page: Option<(String, PageData)>,
+    last_paint: Instant,
     rules_open: bool,
     settings_open: bool,
     run_open: bool,
@@ -998,6 +1000,8 @@ impl Shell {
             rules: default_rules(),
             rule_intensity: initial_settings.rule_intensity,
             spark_history: HashMap::new(),
+            cached_process_page: None,
+            last_paint: Instant::now() - Duration::from_secs(10),
             rules_open: false,
             settings_open: false,
             run_open: false,
@@ -1601,10 +1605,14 @@ impl Shell {
 impl Shell {
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let page = MAIN_PAGES[self.page];
-        let data = (page.build)(self);
+        let data = if page.id == "processes" {
+            self.cached_process_page()
+        } else {
+            (page.build)(self)
+        };
         let mut content = div().flex().flex_col().flex_1().min_h(px(0.0)).w_full();
         for (section_index, section) in data.sections.into_iter().enumerate() {
-            let rows = Arc::new(section.rows);
+            let rows = section.rows;
             let count = rows.len();
             let columns = section.columns.clone();
             let id = section.id;
@@ -1924,14 +1932,50 @@ impl Shell {
         cx.notify();
     }
 
-    fn active_target(&self) -> Option<RowTarget> {
-        let active = self.active.as_ref()?;
+    fn process_page_key(&self) -> String {
+        let columns = self
+            .process_columns
+            .visible_in_order()
+            .iter()
+            .map(|column| format!("{}:{:.0}", column.id, column.width))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.stores.processes.load().generation,
+            self.filter,
+            self.sort_column,
+            self.sort_desc,
+            self.tree_mode,
+            columns,
+            self.process.collapsed_fingerprint()
+        )
+    }
+
+    fn cached_process_page(&mut self) -> PageData {
+        let key = self.process_page_key();
+        if let Some((cached_key, data)) = &self.cached_process_page {
+            if *cached_key == key {
+                return data.clone();
+            }
+        }
+        let data = build_process_page(self);
+        self.cached_process_page = Some((key, data.clone()));
+        data
+    }
+
+    fn active_target(&mut self) -> Option<RowTarget> {
+        let active = self.active.clone()?;
         let page = MAIN_PAGES[self.page];
-        let data = (page.build)(self);
+        let data = if page.id == "processes" {
+            self.cached_process_page()
+        } else {
+            (page.build)(self)
+        };
         for section in data.sections {
-            for row in section.rows {
+            for row in section.rows.iter() {
                 if row.target.id == *active {
-                    return Some(row.target);
+                    return Some(row.target.clone());
                 }
             }
         }
@@ -1942,11 +1986,22 @@ impl Shell {
         match event.keystroke.key.as_str() {
             "up" | "down" => {
                 let page = MAIN_PAGES[self.page];
-                let data = (page.build)(self);
+                let data = if page.id == "processes" {
+                    self.cached_process_page()
+                } else {
+                    (page.build)(self)
+                };
                 let rows: Vec<RowTarget> = data
                     .sections
-                    .into_iter()
-                    .flat_map(|section| section.rows.into_iter().map(|row| row.target))
+                    .iter()
+                    .flat_map(|section| {
+                        section
+                            .rows
+                            .iter()
+                            .cloned()
+                            .map(|row| row.target)
+                            .collect::<Vec<_>>()
+                    })
                     .collect();
                 if rows.is_empty() {
                     return;
@@ -2565,7 +2620,7 @@ fn build_process_page(shell: &Shell) -> PageData {
             id: "processes",
             title: "Processes",
             columns: shell.process_columns.visible_in_order(),
-            rows,
+            rows: std::sync::Arc::new(rows),
         }],
         sources: Vec::new(),
         unavailable: None,
@@ -2763,7 +2818,7 @@ fn build_services_page(shell: &Shell) -> PageData {
             id: "services",
             title: "Services",
             columns: SERVICE_COLUMNS.to_vec(),
-            rows,
+            rows: std::sync::Arc::new(rows),
         }],
         sources: snapshot.sources.clone(),
         unavailable: snapshot.unavailable.clone(),
@@ -2838,13 +2893,13 @@ fn build_network_page(shell: &Shell) -> PageData {
                 id: "network-flows",
                 title: "Connections",
                 columns: NETWORK_FLOW_COLUMNS.to_vec(),
-                rows: flows,
+                rows: std::sync::Arc::new(flows),
             },
             SectionData {
                 id: "network-interfaces",
                 title: "Interfaces",
                 columns: NETWORK_INTERFACE_COLUMNS.to_vec(),
-                rows: interfaces,
+                rows: std::sync::Arc::new(interfaces),
             },
         ],
         sources: snapshot.sources.clone(),
@@ -3466,6 +3521,16 @@ impl ProcessTableDelegate {
         self.visible
             .get(row)
             .and_then(|visible| self.table.rows.get(visible.record))
+    }
+
+    pub fn collapsed_fingerprint(&self) -> String {
+        let mut keys: Vec<String> = self
+            .collapsed
+            .iter()
+            .map(|key| format!("{}:{}", key.pid, key.start))
+            .collect();
+        keys.sort();
+        keys.join(",")
     }
 
     pub fn toggle_key(&mut self, key: ProcessKey) {
