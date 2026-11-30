@@ -3120,6 +3120,34 @@ fn source_strip(sources: Vec<SourceStatus>, cx: &App) -> AnyElement {
                 .child(source.label),
         );
     }
+    let mut legend = div().flex().flex_row().items_center().gap_2().pl_2();
+    for (kind, label) in [
+        (CoreKind::Efficiency, "Efficiency"),
+        (CoreKind::Performance, "Performance"),
+        (CoreKind::Super, "Super"),
+    ] {
+        if !sample.core_kinds.contains(&kind) {
+            continue;
+        }
+        let color: Hsla = match kind {
+            CoreKind::Efficiency => gpui_kit::rgb(0x2dd4bf).into(),
+            CoreKind::Performance => gpui_kit::rgb(0x60a5fa).into(),
+            CoreKind::Super => gpui_kit::rgb(0xc084fc).into(),
+            CoreKind::Unknown => theme.muted_foreground,
+        };
+        legend = legend.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_size(px(10.0))
+                .text_color(theme.muted_foreground)
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
+                .child(label),
+        );
+    }
+    strip = strip.child(legend);
     strip.into_any_element()
 }
 
@@ -5340,10 +5368,17 @@ fn chart_element_sized<T: ChartHost + 'static>(
         .filter(|(index, _)| !hidden.contains(index))
         .flat_map(|(_, series)| series.values.iter().copied())
         .fold(0.0f32, f32::max);
+    let floor = if id.contains("power") {
+        20.0
+    } else if suffix.contains("B/s") {
+        1_048_576.0
+    } else {
+        1.0
+    };
     let max = if percent {
         100.0
     } else {
-        (max_sample * 1.15).max(1.0)
+        (max_sample * 1.35).max(floor)
     };
     let tooltip = state.index.map(|index| {
         let age = series
@@ -5452,7 +5487,14 @@ fn chart_element_sized<T: ChartHost + 'static>(
                         linear_gradient(
                             0.0,
                             linear_color_stop(series.color.opacity(0.30), 0.0),
-                            linear_color_stop(series.color, 1.0),
+                            linear_color_stop(
+                                if percent {
+                                    series.color
+                                } else {
+                                    series.color.opacity(0.78)
+                                },
+                                1.0,
+                            ),
                         ),
                     );
                 }
@@ -8084,13 +8126,25 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                         || sensor.name.contains("PDTR")
                         || sensor.name.to_lowercase().contains("gpu"))
             }) {
-                rows.push((
-                    sensor.name.clone(),
+                let label = if sensor.name.contains("PDTR") {
+                    "SMC PDTR".to_string()
+                } else if sensor.name.to_lowercase().contains("gpu") {
+                    "GPU power (IOReport)".to_string()
+                } else {
+                    sensor.name.clone()
+                };
+                let value = if sensor.name.contains("PDTR") {
+                    "Unavailable\u{1}PDTR unit/key is unverified by the platform".to_string()
+                } else {
                     match sensor.value.value() {
                         Some(value) => format!("{value:.2} W"),
-                        None => format!("Unavailable\u{1}{}", sensor.value.reason().unwrap_or("No power value")),
-                    },
-                ));
+                        None => format!(
+                            "Unavailable\u{1}{}",
+                            sensor.value.reason().unwrap_or("No power value")
+                        ),
+                    }
+                };
+                rows.push((label, value));
             }
             rows.push((
                 "Battery charge".into(),
@@ -8103,6 +8157,16 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                     .map(|value| if value { "Charging".to_string() } else { "On battery".to_string() })
                     .unwrap_or_else(|| "No battery present".into()),
             ));
+            rows.push((
+                "Power sensors".into(),
+                sensors
+                    .sensors
+                    .iter()
+                    .filter(|sensor| sensor.category == "power")
+                    .count()
+                    .to_string(),
+            ));
+            rows.push(("Data age".into(), format!("{sensor_age}s ago")));
             rows
         },
         unavailable: None,
@@ -8457,19 +8521,12 @@ fn per_core_strip(
             .get(index)
             .copied()
             .unwrap_or(CoreKind::Unknown);
-        let color = if *percent > 80.0 {
-            theme.danger
-        } else if *percent > 50.0 {
-            theme.warning
-        } else {
-            theme.success
-        };
         let percent_value = *percent;
         let kind_color = match kind {
-            CoreKind::Super => theme.danger,
-            CoreKind::Performance => theme.accent,
-            CoreKind::Efficiency => theme.muted_foreground,
-            CoreKind::Unknown => theme.border,
+            CoreKind::Super => gpui_kit::rgb(0xc084fc).into(),
+            CoreKind::Performance => gpui_kit::rgb(0x60a5fa).into(),
+            CoreKind::Efficiency => gpui_kit::rgb(0x2dd4bf).into(),
+            CoreKind::Unknown => theme.muted_foreground,
         };
         strip = strip.child(
             div()
@@ -8477,9 +8534,9 @@ fn per_core_strip(
                 .w(px(30.0))
                 .h(px(22.0))
                 .rounded(px(2.0))
-                .bg(theme.table_even)
+                .bg(kind_color.opacity(0.16))
                 .border_1()
-                .border_color(kind_color.opacity(0.55))
+                .border_color(kind_color.opacity(0.75))
                 .relative()
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                     this.hover_tip = Some(HoverTip {
@@ -8503,14 +8560,15 @@ fn per_core_strip(
                         .bottom(px(0.0))
                         .w_full()
                         .h(px((*percent / 100.0 * 22.0).max(1.0)))
-                        .bg(color),
+                        .bg(kind_color),
                 )
                 .child(
                     div()
                         .absolute()
                         .left(px(2.0))
                         .top(px(1.0))
-                        .text_size(px(8.0))
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(format!("{}{}", kind.short(), index)),
                 ),
