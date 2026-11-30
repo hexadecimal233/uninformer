@@ -9,6 +9,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::{Theme, ThemeMode, ThemeColor};
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::{linear_color_stop, linear_gradient};
@@ -930,7 +931,14 @@ impl Shell {
         }
         match std::env::var("UNINFORMER_DEMO_PANEL").ok().as_deref() {
             Some("columns") => shell.columns_open = true,
-            Some("settings") => shell.settings_open = true,
+            Some("settings") => {
+                shell.settings_open = true;
+                shell.settings_tab = std::env::var("UNINFORMER_SETTINGS_TAB")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|tab| *tab <= 6)
+                    .unwrap_or(0);
+            }
             _ => {}
         }
         shell
@@ -4285,169 +4293,126 @@ impl Shell {
         match self.settings_tab {
             0 => {
                 content = content.child(section_label("Default view", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(
-                            Button::new("settings-tree")
-                                .label("Tree")
-                                .compact()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tree_mode = true;
-                                    this.process.set_tree_mode(true);
-                                    this.persist_layout();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("settings-flat")
-                                .label("Flat list")
-                                .compact()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tree_mode = false;
-                                    this.process.set_tree_mode(false);
-                                    this.persist_layout();
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                content = content.child(radio_row(
+                    "settings-table-mode",
+                    &["Tree", "Flat list"],
+                    if self.tree_mode { 0 } else { 1 },
+                    cx,
+                    |this, index, _cx| {
+                        this.tree_mode = index == 0;
+                        this.process.set_tree_mode(this.tree_mode);
+                        this.persist_layout();
+                    },
+                ));
                 content = content.child(section_label("Start page", theme));
-                let mut pages = div().flex().flex_row().gap_2();
-                for (index, page) in MAIN_PAGES.iter().enumerate() {
-                    pages = pages.child(
-                        Button::new(ElementId::Name(format!("settings-page-{index}").into()))
-                            .label(page.label)
-                            .compact()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.page = index;
-                                update_ui_settings(|settings| settings.start_page = index);
-                                cx.notify();
-                            })),
-                    );
-                }
-                content = content.child(pages);
+                content = content.child(radio_row(
+                    "settings-start-page",
+                    &["Processes", "Services", "Network"],
+                    self.page.min(2),
+                    cx,
+                    |this, index, _cx| {
+                        this.page = index;
+                        update_ui_settings(|settings| settings.start_page = index);
+                    },
+                ));
                 content = content.child(section_label("Refresh interval", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .children([(500u64, "0.5 s"), (1000, "1 s"), (2000, "2 s"), (5000, "5 s")].into_iter().map(|(ms, label)| {
-                            Button::new(ElementId::Name(format!("settings-refresh-{ms}").into()))
-                                .label(label)
-                                .compact()
-                                .on_click(cx.listener(move |_this, _, _, cx| {
-                                    uninformer_sampler::set_interval_ms(ms);
-                                    update_ui_settings(|settings| settings.refresh_ms = ms);
-                                    cx.notify();
-                                }))
-                        })),
-                );
+                let refresh = load_settings().refresh_ms;
+                let refresh_index = [500u64, 1000, 2000, 5000]
+                    .iter()
+                    .position(|value| *value == refresh)
+                    .unwrap_or(1);
+                content = content.child(radio_row(
+                    "settings-refresh",
+                    &["0.5 s", "1 s", "2 s", "5 s"],
+                    refresh_index,
+                    cx,
+                    |_this, index, _cx| {
+                        let ms = [500u64, 1000, 2000, 5000][index.min(3)];
+                        uninformer_sampler::set_interval_ms(ms);
+                        update_ui_settings(|settings| settings.refresh_ms = ms);
+                    },
+                ));
                 content = content.child(section_label("History length", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .children([(300u64, "300 samples"), (900, "900 samples"), (3600, "3600 samples")].into_iter().map(|(samples, label)| {
-                            Button::new(ElementId::Name(format!("settings-history-{samples}").into()))
-                                .label(label)
-                                .compact()
-                                .on_click(cx.listener(move |_this, _, _, cx| {
-                                    uninformer_sampler::set_history_capacity(samples);
-                                    update_ui_settings(|settings| settings.history_samples = samples);
-                                    cx.notify();
-                                }))
-                        })),
-                );
+                let hist = load_settings().history_samples;
+                let hist_index = [300u64, 900, 3600]
+                    .iter()
+                    .position(|value| *value == hist)
+                    .unwrap_or(2);
+                content = content.child(radio_row(
+                    "settings-history",
+                    &["300 samples", "900 samples", "3600 samples"],
+                    hist_index,
+                    cx,
+                    |_this, index, _cx| {
+                        let samples = [300u64, 900, 3600][index.min(2)];
+                        uninformer_sampler::set_history_capacity(samples);
+                        update_ui_settings(|settings| settings.history_samples = samples);
+                    },
+                ));
                 content = content.child(section_label("Byte units", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(
-                            Button::new("settings-units-binary")
-                                .label("Binary (1024)")
-                                .compact()
-                                .on_click(cx.listener(|_this, _, _, cx| {
-                                    uninformer_model::set_decimal_units(false);
-                                    update_ui_settings(|settings| settings.decimal_units = false);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("settings-units-decimal")
-                                .label("Decimal (1000)")
-                                .compact()
-                                .on_click(cx.listener(|_this, _, _, cx| {
-                                    uninformer_model::set_decimal_units(true);
-                                    update_ui_settings(|settings| settings.decimal_units = true);
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                let decimal = load_settings().decimal_units;
+                content = content.child(radio_row(
+                    "settings-units",
+                    &["Binary (1024)", "Decimal (1000)"],
+                    if decimal { 1 } else { 0 },
+                    cx,
+                    |_this, index, _cx| {
+                        uninformer_model::set_decimal_units(index == 1);
+                        update_ui_settings(|settings| settings.decimal_units = index == 1);
+                    },
+                ));
             }
             1 => {
                 content = content.child(section_label("Appearance", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .children([AppearanceMode::System, AppearanceMode::Light, AppearanceMode::Dark].into_iter().map(|mode| {
-                            Button::new(ElementId::Name(format!("settings-appearance-{}", mode.label()).into()))
-                                .label(mode.label())
-                                .compact()
-                                .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(mode, cx)))
-                        })),
-                );
+                let appearance_index = match self.appearance {
+                    AppearanceMode::System => 0,
+                    AppearanceMode::Light => 1,
+                    AppearanceMode::Dark => 2,
+                };
+                content = content.child(radio_row(
+                    "settings-appearance",
+                    &["System", "Light", "Dark"],
+                    appearance_index,
+                    cx,
+                    |this, index, cx| {
+                        let mode = match index {
+                            1 => AppearanceMode::Light,
+                            2 => AppearanceMode::Dark,
+                            _ => AppearanceMode::System,
+                        };
+                        this.set_appearance(mode, cx);
+                    },
+                ));
                 content = content.child(section_label("Density", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(
-                            Button::new("settings-density-compact")
-                                .label("Compact rows")
-                                .compact()
-                                .on_click(cx.listener(|_this, _, _, cx| {
-                                    UI_ROW_HEIGHT.store(18, AtomicOrdering::Relaxed);
-                                    update_ui_settings(|settings| settings.density = "compact".into());
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("settings-density-normal")
-                                .label("Normal rows")
-                                .compact()
-                                .on_click(cx.listener(|_this, _, _, cx| {
-                                    UI_ROW_HEIGHT.store(21, AtomicOrdering::Relaxed);
-                                    update_ui_settings(|settings| settings.density = "normal".into());
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                let compact = load_settings().density == "compact";
+                content = content.child(radio_row(
+                    "settings-density",
+                    &["Compact rows", "Normal rows"],
+                    if compact { 0 } else { 1 },
+                    cx,
+                    |_this, index, _cx| {
+                        if index == 0 {
+                            UI_ROW_HEIGHT.store(18, AtomicOrdering::Relaxed);
+                            update_ui_settings(|settings| settings.density = "compact".into());
+                        } else {
+                            UI_ROW_HEIGHT.store(21, AtomicOrdering::Relaxed);
+                            update_ui_settings(|settings| settings.density = "normal".into());
+                        }
+                    },
+                ));
                 content = content.child(section_label("Font size", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .children([11u32, 12, 13].into_iter().map(|size| {
-                            Button::new(ElementId::Name(format!("settings-font-{size}").into()))
-                                .label(format!("{size} px"))
-                                .compact()
-                                .on_click(cx.listener(move |_this, _, _, cx| {
-                                    UI_FONT_SIZE.store(size, AtomicOrdering::Relaxed);
-                                    update_ui_settings(|settings| settings.font_size = size);
-                                    cx.notify();
-                                }))
-                        })),
-                );
+                let font = load_settings().font_size;
+                content = content.child(radio_row(
+                    "settings-font",
+                    &["11 px", "12 px", "13 px"],
+                    if font <= 11 { 0 } else if font == 12 { 1 } else { 2 },
+                    cx,
+                    |_this, index, _cx| {
+                        let size = [11, 12, 13][index.min(2)];
+                        UI_FONT_SIZE.store(size, AtomicOrdering::Relaxed);
+                        update_ui_settings(|settings| settings.font_size = size);
+                    },
+                ));
                 content = content.child(
                     Button::new("settings-reset-appearance")
                         .label("Reset appearance")
@@ -4490,16 +4455,35 @@ impl Shell {
                                     .compact()
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_tray_metric(metric_id, cx))),
                             )
-                            .child(
-                                Button::new(ElementId::Name(format!("settings-tray-mode-{}", metric.key()).into()))
-                                    .label(mode.map(TrayDisplayMode::label).unwrap_or("Off"))
-                                    .compact()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if enabled {
-                                            this.cycle_tray_mode(metric_id, cx);
-                                        }
-                                    })),
-                            )
+                            .child(radio_row(
+                                format!("settings-tray-mode-{}", metric.key()),
+                                &["Graph", "Text", "Both"],
+                                match mode {
+                                    Some(TrayDisplayMode::Graph) => 0,
+                                    Some(TrayDisplayMode::Text) => 1,
+                                    Some(TrayDisplayMode::Both) => 2,
+                                    _ => 2,
+                                },
+                                cx,
+                                move |this, index, cx| {
+                                    if !enabled {
+                                        return;
+                                    }
+                                    let mode = match index {
+                                        0 => TrayDisplayMode::Graph,
+                                        1 => TrayDisplayMode::Text,
+                                        _ => TrayDisplayMode::Both,
+                                    };
+                                    if let Some(item) = this
+                                        .tray_items
+                                        .iter_mut()
+                                        .find(|item| item.metric == metric_id)
+                                    {
+                                        item.mode = mode;
+                                    }
+                                    this.apply_tray_items(cx);
+                                },
+                            ))
                             .child(div().flex_1())
                             .child(
                                 Button::new(ElementId::Name(format!("settings-tray-up-{}", metric.key()).into()))
@@ -4559,25 +4543,25 @@ impl Shell {
             }
             4 => {
                 content = content.child(section_label("Chart time range", theme));
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .children(CHART_RANGE_OPTIONS.into_iter().map(|(seconds, label)| {
-                            Button::new(ElementId::Name(format!("settings-range-{seconds}").into()))
-                                .label(label)
-                                .compact()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    update_ui_settings(|settings| {
-                                        settings.chart_range = seconds;
-                                        settings.statistics_range = seconds;
-                                        settings.details_range = seconds;
-                                    });
-                                    cx.notify();
-                                }))
-                        })),
-                );
+                let current_range = load_settings().statistics_range;
+                let range_index = CHART_RANGE_OPTIONS
+                    .iter()
+                    .position(|(seconds, _)| *seconds == current_range)
+                    .unwrap_or(1);
+                content = content.child(radio_row(
+                    "settings-chart-range",
+                    &["1m", "5m", "15m", "1h"],
+                    range_index,
+                    cx,
+                    |_this, index, _cx| {
+                        let seconds = CHART_RANGE_OPTIONS[index.min(3)].0;
+                        update_ui_settings(|settings| {
+                            settings.chart_range = seconds;
+                            settings.statistics_range = seconds;
+                            settings.details_range = seconds;
+                        });
+                    },
+                ));
                 content = content.child(
                     Button::new("settings-reset-charts")
                         .label("Reset to 5m")
@@ -4734,6 +4718,39 @@ impl Shell {
             self.focus_handle.clone(),
         )
     }
+}
+
+fn radio_row(
+    id: impl Into<String>,
+    labels: &[&'static str],
+    selected: usize,
+    cx: &mut Context<Shell>,
+    handler: impl Fn(&mut Shell, usize, &mut Context<Shell>) + 'static,
+) -> AnyElement {
+    let entity = cx.entity();
+    let handler = std::rc::Rc::new(handler);
+    let id = id.into();
+    let mut group = RadioGroup::horizontal(ElementId::Name(id.clone().into()))
+        .selected_index(Some(selected))
+        .gap_4();
+    for (index, label) in labels.iter().enumerate() {
+        group = group.child(
+            Radio::new(ElementId::Name(format!("{id}-{index}").into()))
+                .label(*label)
+                .checked(index == selected)
+                .accessibility_label(*label),
+        );
+    }
+    group
+        .on_click(move |index, _, cx| {
+            let index = *index;
+            let handler = handler.clone();
+            let _ = entity.update(cx, |this, cx| {
+                handler(this, index, cx);
+                cx.notify();
+            });
+        })
+        .into_any_element()
 }
 
 fn section_label(label: &str, theme: ThemeColor) -> AnyElement {
