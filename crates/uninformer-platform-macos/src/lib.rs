@@ -2804,7 +2804,11 @@ fn process_details_impl(key: ProcessKey) -> ProcessDetails {
         details.memory = FieldState::Unavailable(reason.clone());
         details.environment = FieldState::Unavailable(reason.clone());
         details.network = FieldState::Unavailable(reason.clone());
-        details.security = FieldState::Unavailable(reason);
+        details.security = FieldState::Unavailable(reason.clone());
+        details.cmdline = FieldState::Unavailable(reason.clone());
+        details.cwd = FieldState::Unavailable(reason.clone());
+        details.bundle_id = FieldState::Unavailable(reason.clone());
+        details.launchd_label = FieldState::Unavailable(reason);
         return details;
     };
     if bsd.pbi_start_tvsec != key.start {
@@ -2815,7 +2819,11 @@ fn process_details_impl(key: ProcessKey) -> ProcessDetails {
         details.memory = FieldState::Unavailable(reason.clone());
         details.environment = FieldState::Unavailable(reason.clone());
         details.network = FieldState::Unavailable(reason.clone());
-        details.security = FieldState::Unavailable(reason);
+        details.security = FieldState::Unavailable(reason.clone());
+        details.cmdline = FieldState::Unavailable(reason.clone());
+        details.cwd = FieldState::Unavailable(reason.clone());
+        details.bundle_id = FieldState::Unavailable(reason.clone());
+        details.launchd_label = FieldState::Unavailable(reason);
         return details;
     }
     let pid = key.pid as i32;

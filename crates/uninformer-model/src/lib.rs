@@ -550,6 +550,30 @@ pub struct ProcessDetails {
 
 pub type ProcessDetail = ProcessDetails;
 
+impl ProcessDetails {
+    /// A bound window whose target was gone before any fetch completed.
+    /// Never reuse the "No process selected" placeholder for this case.
+    pub fn not_captured(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            key: ProcessKey { pid: 0, start: 0 },
+            generation: 0,
+            sampled_at: Instant::now(),
+            threads: FieldState::Unavailable(reason.clone()),
+            modules: FieldState::Unavailable(reason.clone()),
+            handles: FieldState::Unavailable(reason.clone()),
+            memory: FieldState::Unavailable(reason.clone()),
+            environment: FieldState::Unavailable(reason.clone()),
+            network: FieldState::Unavailable(reason.clone()),
+            security: FieldState::Unavailable(reason.clone()),
+            cmdline: FieldState::Unavailable("Not captured before exit".to_string()),
+            cwd: FieldState::Unavailable("Not captured before exit".to_string()),
+            bundle_id: FieldState::Unavailable("Not captured before exit".to_string()),
+            launchd_label: FieldState::Unavailable("Not captured before exit".to_string()),
+        }
+    }
+}
+
 impl Default for ProcessDetails {
     fn default() -> Self {
         Self {
@@ -964,17 +988,34 @@ pub fn format_percent(value: f32) -> String {
     format!("{value:.1}%")
 }
 
+/// Process Hacker-style relative duration: unbounded hours, always
+/// zero-padded minutes and seconds. Never converts to days.
+pub fn format_duration_hms(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        (seconds % 3_600) / 60,
+        seconds % 60
+    )
+}
+
 pub fn format_uptime(seconds: u64) -> String {
-    let days = seconds / 86_400;
-    let hours = (seconds % 86_400) / 3_600;
-    let minutes = (seconds % 3_600) / 60;
-    if days > 0 {
-        format!("{days}d {hours}h {minutes}m")
-    } else if hours > 0 {
-        format!("{hours}h {minutes}m")
-    } else {
-        format!("{minutes}m")
-    }
+    format_duration_hms(seconds)
+}
+
+/// Absolute local timestamp components: YYYY-MM-DD HH:MM:SS.
+pub fn format_civil_datetime(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year, month, day, hour, minute, second
+    )
 }
 
 pub fn format_time_secs(secs: u64) -> String {
@@ -988,6 +1029,32 @@ pub fn format_time_secs(secs: u64) -> String {
         (secs % 3_600) / 60,
         secs % 60
     )
+}
+
+#[cfg(test)]
+mod time_format_tests {
+    use super::{format_civil_datetime, format_duration_hms};
+
+    #[test]
+    fn relative_duration_keeps_unbounded_hours() {
+        assert_eq!(format_duration_hms(0), "00:00:00");
+        assert_eq!(format_duration_hms(59), "00:00:59");
+        assert_eq!(format_duration_hms(3_600 + 25 * 60 + 6), "01:25:06");
+        assert_eq!(format_duration_hms(123 * 3_600 + 45 * 60 + 6), "123:45:06");
+        assert_eq!(format_duration_hms(1_234 * 3_600 + 5 * 60 + 9), "1234:05:09");
+    }
+
+    #[test]
+    fn absolute_time_keeps_date_and_seconds() {
+        assert_eq!(
+            format_civil_datetime(2026, 11, 30, 23, 59, 6),
+            "2026-11-30 23:59:06"
+        );
+        assert_eq!(
+            format_civil_datetime(2027, 1, 2, 0, 0, 9),
+            "2027-01-02 00:00:09"
+        );
+    }
 }
 
 #[cfg(test)]

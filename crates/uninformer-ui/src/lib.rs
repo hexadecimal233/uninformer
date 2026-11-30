@@ -344,6 +344,7 @@ struct HoverTip {
     text: String,
     x: f32,
     y: f32,
+    at: Instant,
 }
 
 #[derive(Clone)]
@@ -1191,6 +1192,14 @@ impl Shell {
             }
         }
 
+        if self
+            .hover_tip
+            .as_ref()
+            .is_some_and(|tip| tip.at.elapsed() > Duration::from_millis(1500))
+        {
+            self.hover_tip = None;
+            dirty = true;
+        }
         if let Some(notice) = &self.notice {
             if notice.at.elapsed() > Duration::from_secs(6) {
                 self.notice = None;
@@ -1258,6 +1267,16 @@ impl Shell {
             return;
         }
         self.stores.request_details(key);
+        // Capture synchronously while the process still exists. The sampler
+        // also runs a background fetch, but short-lived processes can exit
+        // before it publishes.
+        let captured = self.stores.platform.process_details(key);
+        let captured = if captured.generation == 0 && matches!(captured.cmdline, FieldState::Unavailable(ref reason) if reason == "No process selected") {
+            uninformer_model::ProcessDetails::not_captured("Not captured before exit")
+        } else {
+            captured
+        };
+        self.stores.details.store(std::sync::Arc::new(captured.clone()));
         let stores = self.stores.clone();
         let settings = load_settings();
         let options = WindowOptions {
@@ -1270,7 +1289,7 @@ impl Shell {
             ..Default::default()
         };
         match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| DetailsView::new(key, stores, window, cx))
+            cx.new(|cx| DetailsView::new(key, stores, Some(captured.clone()), window, cx))
         }) {
             Ok((handle, _)) => {
                 self.detail_windows.insert(key, handle);
@@ -1316,6 +1335,7 @@ impl Shell {
             .child(
                 Button::new("refresh")
                     .label("Refresh")
+                    .text_size(px(12.0))
                     .icon(Icon::new(IconName::RefreshCw).size(px(15.0)))
                     .compact()
                     .ghost()
@@ -1324,6 +1344,7 @@ impl Shell {
             .child(
                 Button::new("pause")
                     .label(if self.paused { "Resume" } else { "Pause" })
+                    .text_size(px(12.0))
                     .icon(if self.paused { IconName::Play } else { IconName::Pause })
                     .compact()
                     .ghost()
@@ -1338,6 +1359,7 @@ impl Shell {
                     .gap_1()
                     .px_2()
                     .h_full()
+                    .text_size(px(12.0))
                     .text_color(cx.theme().colors.foreground)
                     .rounded(px(4.0))
                     .hover(|this| this.bg(cx.theme().colors.accent.opacity(0.18)))
@@ -1348,6 +1370,7 @@ impl Shell {
             .child(
                 Button::new("run")
                     .label("Run")
+                    .text_size(px(12.0))
                     .icon(IconName::Play)
                     .compact()
                     .ghost()
@@ -1360,6 +1383,7 @@ impl Shell {
             .child(
                 Button::new("view")
                     .label("View")
+                    .text_size(px(12.0))
                     .icon(IconName::ChevronDown)
                     .compact()
                     .ghost()
@@ -1372,6 +1396,7 @@ impl Shell {
             .child(
                 Button::new("tree-mode")
                     .label(if self.tree_mode { "Tree mode" } else { "List mode" })
+                    .text_size(px(12.0))
                     .icon(Icon::new(IconName::ChevronDown).size(px(15.0)))
                     .compact()
                     .ghost()
@@ -1385,6 +1410,7 @@ impl Shell {
             .child(
                 Button::new("columns")
                     .label("Columns")
+                    .text_size(px(12.0))
                     .icon(Icon::new(IconName::PanelLeft).size(px(15.0)))
                     .compact()
                     .ghost()
@@ -1398,6 +1424,7 @@ impl Shell {
             .child(
                 Button::new("settings")
                     .label("Settings")
+                    .text_size(px(12.0))
                     .icon(IconName::Settings)
                     .compact()
                     .ghost()
@@ -1411,6 +1438,7 @@ impl Shell {
             .child(
                 Button::new("rules")
                     .label("Rules")
+                    .text_size(px(12.0))
                     .icon(Icon::new(IconName::Settings).size(px(15.0)))
                     .compact()
                     .ghost()
@@ -1865,6 +1893,7 @@ impl Shell {
                         text: hover_text.clone(),
                         x: event.position.x.as_f32(),
                         y: event.position.y.as_f32(),
+                        at: Instant::now(),
                     });
                     cx.notify();
                 }))
@@ -2033,6 +2062,11 @@ impl Render for Shell {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.on_key(event, cx);
             }))
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                if this.hover_tip.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_drag_move(cx.listener(
                 |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
                     let drag = event.drag(cx);
@@ -2187,16 +2221,7 @@ fn column_index(id: &str) -> Option<usize> {
 }
 
 fn format_duration_ns(ns: u64) -> String {
-    let seconds = ns / 1_000_000_000;
-    if seconds >= 3600 {
-        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
-    } else if seconds >= 60 {
-        format!("{}m {:02}s", seconds / 60, seconds % 60)
-    } else if seconds > 0 {
-        format!("{seconds}s")
-    } else {
-        format!("{}ms", ns / 1_000_000)
-    }
+    uninformer_model::format_duration_hms(ns / 1_000_000_000)
 }
 
 fn format_energy_nj(nj: u64) -> String {
@@ -2219,7 +2244,14 @@ fn format_epoch_short(secs: u64) -> String {
     if ok.is_null() {
         return "Unknown".to_string();
     }
-    format!("{:02}:{:02}", time.tm_hour, time.tm_min)
+    uninformer_model::format_civil_datetime(
+        time.tm_year + 1900,
+        time.tm_mon + 1,
+        time.tm_mday,
+        time.tm_hour,
+        time.tm_min,
+        time.tm_sec,
+    )
 }
 
 fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
@@ -3878,7 +3910,6 @@ impl Shell {
             .shadow_md()
             .text_size(px(11.0))
             .text_color(theme.foreground)
-            .occlude()
             .child(text)
             .into_any_element()
     }
@@ -6392,6 +6423,7 @@ impl DetailsView {
     fn new(
         key: ProcessKey,
         stores: Arc<Stores>,
+        captured: Option<uninformer_model::ProcessDetails>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -6417,9 +6449,24 @@ impl DetailsView {
                     let processes = this.stores.processes.load().generation;
                     if processes != this.last_process_generation {
                         this.last_process_generation = processes;
+                        let alive = this
+                            .stores
+                            .processes
+                            .load()
+                            .find(this.key)
+                            .is_some();
+                        if !alive
+                            && this.cached_record.is_some()
+                            && this.exited_at.is_none()
+                        {
+                            this.exited_at = Some(std::time::SystemTime::now());
+                        }
                         dirty = true;
                     }
-                    if dirty && this.window_active {
+                    if this.exited_at.is_none() {
+                        dirty = true;
+                    }
+                    if dirty && (this.window_active || this.exited_at.is_some()) {
                         cx.notify();
                     }
                 })
@@ -6442,10 +6489,12 @@ impl DetailsView {
             }
         });
         let initial_record = stores.processes.load().find(key).cloned();
-        let initial_details = {
+        let initial_details = captured.or_else(|| {
             let details = stores.details.load_full();
             (details.key == key && details.generation > 0).then(|| (*details).clone())
-        };
+        }).or_else(|| Some(uninformer_model::ProcessDetails::not_captured(
+            "Not captured before exit",
+        )));
         Self {
             key,
             stores,
@@ -6499,12 +6548,17 @@ impl DetailsView {
 
     fn details_snapshot(&mut self) -> std::sync::Arc<uninformer_model::ProcessDetails> {
         let live = self.stores.details.load_full();
-        if live.key == self.key && live.generation > 0 {
+        let placeholder = live.cmdline.reason().is_some_and(|reason| {
+            reason == "No process selected" || reason == "Process no longer exists"
+        });
+        if live.key == self.key && live.generation > 0 && !placeholder {
             self.cached_details = Some((*live).clone());
         }
         match self.cached_details.clone() {
             Some(details) => std::sync::Arc::new(details),
-            None => std::sync::Arc::new(uninformer_model::ProcessDetails::default()),
+            None => std::sync::Arc::new(uninformer_model::ProcessDetails::not_captured(
+                "Not captured before exit",
+            )),
         }
     }
 
@@ -6617,7 +6671,7 @@ impl Render for DetailsView {
                 .justify_center()
                 .bg(theme.background)
                 .text_color(theme.foreground)
-                .child(format!("PID {} is no longer in the process table", self.key.pid))
+                .child("Waiting for the first process snapshot")
                 .into_any_element();
         };
         self.sample_history(&record);
@@ -6922,7 +6976,7 @@ fn details_unavailable(view: &DetailsView, reason: &str, cx: &mut Context<Detail
 
 fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
     let Some(record) = view.record() else {
-        return section_message("Process exited", Tone::Muted, cx);
+        return section_message("No cached snapshot is available for this process", Tone::Muted, cx);
     };
     let theme = cx.theme().colors;
     let details = view.details_snapshot();
@@ -9460,6 +9514,11 @@ impl Render for MonitorView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.handle_monitor_key(event, cx);
             }))
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                if this.hover_tip.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
@@ -9658,6 +9717,7 @@ fn per_core_strip(
                         ),
                         x: event.position.x.as_f32(),
                         y: event.position.y.as_f32(),
+                        at: Instant::now(),
                     });
                     cx.notify();
                 }))
