@@ -421,3 +421,236 @@ mod tests {
         assert!((0.0..=130.0).contains(&value), "Tp01 out of range: {value}");
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmcError {
+    Unavailable(String),
+    Timeout,
+    Failed(String),
+}
+
+impl std::fmt::Display for SmcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(reason) => write!(f, "SMC unavailable: {reason}"),
+            Self::Timeout => write!(f, "SMC request timed out"),
+            Self::Failed(reason) => write!(f, "SMC request failed: {reason}"),
+        }
+    }
+}
+
+enum Command {
+    Keys(std::sync::mpsc::Sender<Result<Vec<String>, String>>),
+    Read(String, std::sync::mpsc::Sender<Result<RawReading, String>>),
+    ReadNumber(String, std::sync::mpsc::Sender<Result<f64, String>>),
+}
+
+fn receive<T>(rx: std::sync::mpsc::Receiver<T>, timeout: std::time::Duration) -> Result<T, SmcError> {
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(SmcError::Timeout),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(SmcError::Unavailable("SMC worker stopped".to_string()))
+        }
+    }
+}
+
+pub struct SharedSmc {
+    tx: std::sync::mpsc::Sender<Command>,
+    cache: std::sync::Arc<std::sync::Mutex<HashMap<String, (f64, std::time::Instant)>>>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl SharedSmc {
+    fn get() -> &'static Self {
+        static WORKER: std::sync::OnceLock<SharedSmc> = std::sync::OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Command>();
+            let cache = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let last_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let worker_cache = cache.clone();
+            let worker_error = last_error.clone();
+            std::thread::Builder::new()
+                .name("uninformer-smc-worker".to_string())
+                .spawn(move || smc_worker(rx, worker_cache, worker_error))
+                .expect("spawn SMC worker");
+            Self {
+                tx,
+                cache,
+                last_error,
+            }
+        })
+    }
+
+    pub fn keys(timeout: std::time::Duration) -> Result<Vec<String>, SmcError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self::get()
+            .tx
+            .send(Command::Keys(tx))
+            .map_err(|_| SmcError::Unavailable("SMC worker is not running".to_string()))?;
+        receive(rx, timeout).and_then(|result| result.map_err(SmcError::Failed))
+    }
+
+    pub fn read(key: &str, timeout: std::time::Duration) -> Result<RawReading, SmcError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self::get()
+            .tx
+            .send(Command::Read(key.to_string(), tx))
+            .map_err(|_| SmcError::Unavailable("SMC worker is not running".to_string()))?;
+        receive(rx, timeout).and_then(|result| result.map_err(SmcError::Failed))
+    }
+
+    pub fn read_number(key: &str, timeout: std::time::Duration) -> Result<f64, SmcError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self::get()
+            .tx
+            .send(Command::ReadNumber(key.to_string(), tx))
+            .map_err(|_| SmcError::Unavailable("SMC worker is not running".to_string()))?;
+        receive(rx, timeout).and_then(|result| result.map_err(SmcError::Failed))
+    }
+
+    pub fn cached(key: &str) -> Option<(f64, std::time::Instant)> {
+        Self::get()
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(key).copied())
+    }
+
+    pub fn last_error() -> Option<String> {
+        Self::get().last_error.lock().ok().and_then(|error| error.clone())
+    }
+}
+
+fn smc_worker(
+    rx: std::sync::mpsc::Receiver<Command>,
+    cache: std::sync::Arc<std::sync::Mutex<HashMap<String, (f64, std::time::Instant)>>>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) {
+    let mut client: Option<Smc> = None;
+    let mut next_retry = std::time::Instant::now();
+    while let Ok(command) = rx.recv() {
+        if client.is_none() {
+            if std::time::Instant::now() < next_retry {
+                reply_error(command, "SMC connection is in retry backoff");
+                continue;
+            }
+            match Smc::open() {
+                Ok(opened) => {
+                    client = Some(opened);
+                    if let Ok(mut error) = last_error.lock() {
+                        *error = None;
+                    }
+                }
+                Err(error) => {
+                    next_retry = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = Some(error.clone());
+                    }
+                    reply_error(command, &error);
+                    continue;
+                }
+            }
+        }
+        let Some(smc) = client.as_mut() else {
+            reply_error(command, "SMC connection is unavailable");
+            continue;
+        };
+        match command {
+            Command::Keys(reply) => match smc.keys() {
+                Ok(keys) => {
+                    let _ = reply.send(Ok(keys.to_vec()));
+                }
+                Err(error) => {
+                    if fatal(&error) {
+                        client = None;
+                        next_retry = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    }
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = Some(error.clone());
+                    }
+                    let _ = reply.send(Err(error));
+                }
+            },
+            Command::Read(key, reply) => match smc.read(&key) {
+                Ok(reading) => {
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = None;
+                    }
+                    let _ = reply.send(Ok(reading));
+                }
+                Err(error) => {
+                    if fatal(&error) {
+                        client = None;
+                        next_retry = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    }
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = Some(error.clone());
+                    }
+                    let _ = reply.send(Err(error));
+                }
+            },
+            Command::ReadNumber(key, reply) => match smc.read_number(&key) {
+                Ok(value) => {
+                    if let Ok(mut cache) = cache.lock() {
+                        cache.insert(key, (value, std::time::Instant::now()));
+                    }
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = None;
+                    }
+                    let _ = reply.send(Ok(value));
+                }
+                Err(error) => {
+                    if fatal(&error) {
+                        client = None;
+                        next_retry = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    }
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = Some(error.clone());
+                    }
+                    let _ = reply.send(Err(error));
+                }
+            },
+        }
+    }
+}
+
+fn reply_error(command: Command, error: &str) {
+    match command {
+        Command::Keys(reply) => {
+            let _ = reply.send(Err(error.to_string()));
+        }
+        Command::Read(_, reply) => {
+            let _ = reply.send(Err(error.to_string()));
+        }
+        Command::ReadNumber(_, reply) => {
+            let _ = reply.send(Err(error.to_string()));
+        }
+    }
+}
+
+fn fatal(error: &str) -> bool {
+    error.contains("IOConnectCallStructMethod")
+        || error.contains("IOBusy")
+        || error.contains("not responding")
+        || error.contains("0x")
+}
+
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn receive_returns_typed_timeout() {
+        let (_tx, rx) = std::sync::mpsc::channel::<u8>();
+        assert_eq!(receive(rx, Duration::from_millis(20)), Err(SmcError::Timeout));
+    }
+
+    #[test]
+    fn fatal_io_errors_trigger_reconnect() {
+        assert!(fatal("IOConnectCallStructMethod failed: 0xe00002c1"));
+        assert!(!fatal("SMC key not found"));
+    }
+}
