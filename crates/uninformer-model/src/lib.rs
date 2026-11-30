@@ -553,6 +553,15 @@ pub type ProcessDetail = ProcessDetails;
 impl ProcessDetails {
     /// A bound window whose target was gone before any fetch completed.
     /// Never reuse the "No process selected" placeholder for this case.
+    pub fn loading() -> Self {
+        let mut details = Self::not_captured("Loading process details");
+        details.cmdline = FieldState::Unavailable("Loading process details…".to_string());
+        details.cwd = FieldState::Unavailable("Loading process details…".to_string());
+        details.bundle_id = FieldState::Unavailable("Loading process details…".to_string());
+        details.launchd_label = FieldState::Unavailable("Loading process details…".to_string());
+        details
+    }
+
     pub fn not_captured(reason: impl Into<String>) -> Self {
         let reason = reason.into();
         Self {

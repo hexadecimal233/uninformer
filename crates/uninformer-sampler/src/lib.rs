@@ -137,6 +137,10 @@ fn fill_disk_smart(snapshot: &mut DiskSnapshot, ops: Option<Arc<dyn HelperOps>>)
     }
 }
 
+fn detail_cache_fresh(details: &ProcessDetails, now: Instant) -> bool {
+    now.duration_since(details.sampled_at) < Duration::from_secs(2)
+}
+
 fn watchdog_missed(last: u64, now: u64) -> bool {
     last == now
 }
@@ -195,7 +199,13 @@ pub struct Stores {
     pub npus: ArcSwap<NpuSnapshot>,
     pub sensors: ArcSwap<SensorSnapshot>,
     pub details: ArcSwap<ProcessDetails>,
+    pub details_cache: ArcSwap<std::collections::HashMap<ProcessKey, ProcessDetails>>,
+    pub detail_generation: AtomicU64,
     pub detail_request: ArcSwap<Option<ProcessKey>>,
+    detail_tx: Sender<ProcessKey>,
+    detail_rx: Mutex<Option<Receiver<ProcessKey>>>,
+    detail_cancel: Sender<ProcessKey>,
+    detail_cancelled: Arc<Mutex<std::collections::HashSet<ProcessKey>>>,
     pub caps: ArcSwap<CapabilitySet>,
     pub helper: ArcSwap<HelperSnapshot>,
     pub helper_ops: ArcSwap<Option<Arc<dyn HelperOps>>>,
@@ -205,6 +215,18 @@ pub struct Stores {
 impl Stores {
     pub fn new(platform: Arc<dyn Platform>) -> Self {
         let caps = platform.capabilities();
+        let (detail_tx, detail_rx) = mpsc::channel();
+        let (detail_cancel, cancel_rx) = mpsc::channel();
+        let detail_cancelled = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let cancelled = detail_cancelled.clone();
+        thread::Builder::new()
+            .name("uninformer-detail-cancel".into())
+            .spawn(move || {
+                while let Ok(key) = cancel_rx.recv() {
+                    cancelled.lock().unwrap().insert(key);
+                }
+            })
+            .ok();
         Self {
             platform,
             processes: ArcSwap::from_pointee(ProcessTable::default()),
@@ -217,7 +239,13 @@ impl Stores {
             npus: ArcSwap::from_pointee(NpuSnapshot::default()),
             sensors: ArcSwap::from_pointee(SensorSnapshot::default()),
             details: ArcSwap::from_pointee(ProcessDetails::default()),
+            details_cache: ArcSwap::from_pointee(std::collections::HashMap::new()),
+            detail_generation: AtomicU64::new(0),
             detail_request: ArcSwap::from_pointee(None),
+            detail_tx,
+            detail_rx: Mutex::new(Some(detail_rx)),
+            detail_cancel,
+            detail_cancelled,
             caps: ArcSwap::from_pointee(caps),
             helper: ArcSwap::from_pointee(HelperSnapshot::default()),
             helper_ops: ArcSwap::from_pointee(None),
@@ -231,6 +259,11 @@ impl Stores {
 
     pub fn request_details(&self, key: ProcessKey) {
         self.detail_request.store(Arc::new(Some(key)));
+        let _ = self.detail_tx.send(key);
+    }
+
+    pub fn cancel_details(&self, key: ProcessKey) {
+        let _ = self.detail_cancel.send(key);
     }
 }
 
@@ -565,39 +598,74 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
     let detail_platform = platform.clone();
     let detail_stores = stores.clone();
     let detail_stop = stop.clone();
+    let detail_rx = stores
+        .detail_rx
+        .lock()
+        .unwrap()
+        .take()
+        .expect("detail receiver is installed once");
     threads.push(
         thread::Builder::new()
-            .name("uninformer-detail-sampler".into())
+            .name("uninformer-detail-worker".into())
             .spawn(move || {
-                let mut generation = 0u64;
+                let mut pending: std::collections::HashSet<ProcessKey> =
+                    std::collections::HashSet::new();
                 while !detail_stop.load(Ordering::Relaxed) {
-                    let requested = **detail_stores.detail_request.load();
-                    if let Some(key) = requested {
-                        let started = Instant::now();
+                    match detail_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(key) => {
+                            pending.insert(key);
+                            while let Ok(key) = detail_rx.try_recv() {
+                                pending.insert(key);
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    for key in pending.drain() {
+                        if detail_stores
+                            .detail_cancelled
+                            .lock()
+                            .unwrap()
+                            .remove(&key)
+                        {
+                            continue;
+                        }
+                        let fresh = detail_stores
+                            .details_cache
+                            .load()
+                            .get(&key)
+                            .is_some_and(|details| detail_cache_fresh(details, Instant::now()));
+                        if fresh {
+                            continue;
+                        }
                         let mut details = detail_platform.process_details(key);
                         fill_details_from_helper(
                             &mut details,
                             detail_stores.helper_ops.load().as_ref().clone(),
                             key,
                         );
-                        generation = generation.wrapping_add(1);
+                        let generation = detail_stores
+                            .detail_generation
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1);
                         details.generation = generation;
                         details.sampled_at = Instant::now();
-                        detail_stores.details.store(Arc::new(details));
+                        let mut cache =
+                            (**detail_stores.details_cache.load()).clone();
+                        cache.insert(key, details.clone());
+                        detail_stores.details_cache.store(Arc::new(cache));
+                        if **detail_stores.detail_request.load() == Some(key) {
+                            detail_stores.details.store(Arc::new(details));
+                        }
                         detail_stores.ticker.send(Tick {
                             domain: Domain::Details,
                             generation,
                             at: Instant::now(),
                         });
-                        let elapsed = started.elapsed();
-                        let wait = Duration::from_millis(750).saturating_sub(elapsed);
-                        thread::sleep(wait);
-                    } else {
-                        thread::sleep(Duration::from_millis(250));
                     }
                 }
             })
-            .expect("spawn detail sampler"),
+            .expect("spawn detail worker"),
     );
 
     SamplerHandle {
@@ -785,5 +853,28 @@ mod cadence_tests {
     fn inactive_slows_every_domain_without_changing_user_value() {
         assert_eq!(effective_interval_for(Duration::from_secs(1), true), INACTIVE_CADENCE);
         assert_eq!(effective_interval_for(Duration::from_secs(3), true), INACTIVE_CADENCE);
+    }
+}
+
+#[cfg(test)]
+mod detail_cache_tests {
+    use super::detail_cache_fresh;
+    use std::time::{Duration, Instant};
+    use uninformer_model::ProcessDetails;
+
+    #[test]
+    fn detail_cache_is_keyed_ttl_bounded() {
+        let keyed = ProcessDetails {
+            key: uninformer_model::ProcessKey { pid: 42, start: 7 },
+            sampled_at: Instant::now(),
+            ..ProcessDetails::default()
+        };
+        assert!(detail_cache_fresh(&keyed, Instant::now()));
+        let stale = ProcessDetails {
+            sampled_at: Instant::now() - Duration::from_secs(3),
+            ..keyed.clone()
+        };
+        assert!(!detail_cache_fresh(&stale, Instant::now()));
+        assert_eq!(stale.key.pid, 42);
     }
 }

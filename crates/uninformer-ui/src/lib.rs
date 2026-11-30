@@ -1276,16 +1276,6 @@ impl Shell {
             return;
         }
         self.stores.request_details(key);
-        // Capture synchronously while the process still exists. The sampler
-        // also runs a background fetch, but short-lived processes can exit
-        // before it publishes.
-        let captured = self.stores.platform.process_details(key);
-        let captured = if captured.generation == 0 && matches!(captured.cmdline, FieldState::Unavailable(ref reason) if reason == "No process selected") {
-            uninformer_model::ProcessDetails::not_captured("Not captured before exit")
-        } else {
-            captured
-        };
-        self.stores.details.store(std::sync::Arc::new(captured.clone()));
         let stores = self.stores.clone();
         let settings = load_settings();
         let options = WindowOptions {
@@ -1298,7 +1288,7 @@ impl Shell {
             ..Default::default()
         };
         match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| DetailsView::new(key, stores, Some(captured.clone()), window, cx))
+            cx.new(|cx| DetailsView::new(key, stores, None, window, cx))
         }) {
             Ok((handle, _)) => {
                 self.detail_windows.insert(key, handle);
@@ -5480,119 +5470,51 @@ fn service_action(this: &mut Shell, target: &RowTarget, action: &str, cx: &mut C
         this.set_notice("No service is associated with this row", Tone::Muted, cx);
         return;
     };
-    let snapshot = this.stores.services.load_full();
-    let Some(service) = snapshot.services.iter().find(|service| service.label == label) else {
-        this.set_notice(format!("Service {label} is no longer present"), Tone::Muted, cx);
-        return;
-    };
-    let domain = service.domain.to_lowercase();
-    let system = domain.contains("system")
-        || service.service_type.to_lowercase().contains("daemon")
-        || service.service_type.to_lowercase().contains("system");
     let helper = this.stores.helper.load_full();
-    if system {
-        if !helper.can("LaunchdSystem") {
-            let reason = helper
-                .capability("LaunchdSystem")
-                .map(|cap| cap.detail.clone())
-                .filter(|detail| !detail.is_empty())
-                .unwrap_or_else(|| helper.remedy.clone());
-            this.set_notice(
-                format!(
-                    "System service {label} needs the helper ({}): {}",
-                    helper.state.label(),
-                    reason
-                ),
-                Tone::Warning,
-                cx,
-            );
-            return;
-        }
-        let ops = this.stores.helper_ops.load().as_ref().clone();
-        let Some(ops) = ops else {
-            this.set_notice("Helper is connected but not callable", Tone::Warning, cx);
-            return;
-        };
-        let result = if action == "restart" {
-            ops.launchd_action("stop", &label)
-                .and_then(|_| ops.launchd_action("start", &label))
-        } else {
-            ops.launchd_action(action, &label)
-        };
-        match result {
-            Ok(status) if status == 0 => {
-                this.set_notice(format!("{label}: {action} requested via helper"), Tone::Success, cx)
-            }
-            Ok(status) => this.set_notice(
-                format!("{label}: helper returned status {status} for {action}"),
-                Tone::Danger,
-                cx,
+    if !helper.can("LaunchdSystem") {
+        let reason = helper
+            .capability("LaunchdSystem")
+            .map(|cap| cap.detail.clone())
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or_else(|| helper.remedy.clone());
+        this.set_notice(
+            format!(
+                "{label}: service actions need the helper ({}): {}",
+                helper.state.label(),
+                reason
             ),
-            Err(error) => this.set_notice(error, Tone::Danger, cx),
-        }
+            Tone::Warning,
+            cx,
+        );
         return;
     }
-    #[cfg(target_os = "macos")]
-    let result = {
-        let uid = unsafe { libc::geteuid() };
-        let target = if domain.contains("gui") || service.service_type.to_lowercase().contains("agent") {
-            format!("gui/{uid}/{label}")
-        } else {
-            label.clone()
-        };
-        let command = match action {
-            "start" => vec!["kickstart".into(), "-k".into(), target.clone()],
-            "stop" => vec!["kill".into(), "SIGTERM".into(), target.clone()],
-            "restart" => vec!["kickstart".into(), "-k".into(), target.clone()],
-            "load" => vec!["load".into(), "-w".into(), target.clone()],
-            "unload" => vec!["unload".into(), "-w".into(), target.clone()],
-            _ => vec![],
-        };
-        if command.is_empty() {
-            Err(format!("unknown service action: {action}"))
-        } else {
-            match std::process::Command::new("launchctl").args(&command).output() {
-                Ok(output) if output.status.success() => Ok(format!("{label}: {action} completed")),
-                Ok(output) => Err(format!(
-                    "{label}: launchctl {action} failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )),
-                Err(error) => Err(format!("launchctl {action}: {error}")),
-            }
-        }
+    let Some(ops) = this.stores.helper_ops.load().as_ref().clone() else {
+        this.set_notice(
+            format!("{label}: helper is connected but not callable"),
+            Tone::Warning,
+            cx,
+        );
+        return;
     };
-    #[cfg(target_os = "linux")]
-    let result = {
-        let unit = service.label.clone();
-        let verb = match action {
-            "start" => "start",
-            "stop" => "stop",
-            "restart" => "restart",
-            "load" => "enable",
-            "unload" => "disable",
-            _ => "",
-        };
-        if verb.is_empty() {
-            Err(format!("unknown service action: {action}"))
-        } else {
-            match std::process::Command::new("systemctl")
-                .arg("--user")
-                .arg(verb)
-                .arg(&unit)
-                .output()
-            {
-                Ok(output) if output.status.success() => Ok(format!("{label}: {action} completed")),
-                Ok(output) => Err(format!(
-                    "{label}: systemctl {verb} failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )),
-                Err(error) => Err(format!("systemctl {verb}: {error}")),
-            }
-        }
+    this.set_notice(format!("{label}: {action} requested"), Tone::Muted, cx);
+    let result = if action == "restart" {
+        ops.launchd_action("stop", &label)
+            .and_then(|_| ops.launchd_action("start", &label))
+    } else {
+        ops.launchd_action(action, &label)
     };
     match result {
-        Ok(message) => this.set_notice(message, Tone::Success, cx),
-        Err(error) => this.set_notice(error, Tone::Danger, cx),
+        Ok(status) if status == 0 => this.set_notice(
+            format!("{label}: {action} completed via helper"),
+            Tone::Success,
+            cx,
+        ),
+        Ok(status) => this.set_notice(
+            format!("{label}: helper returned status {status} for {action}"),
+            Tone::Danger,
+            cx,
+        ),
+        Err(error) => this.set_notice(format!("{label}: {action} denied: {error}"), Tone::Danger, cx),
     }
 }
 
@@ -6464,6 +6386,7 @@ impl ChartHost for DetailsView {
 
 impl Drop for DetailsView {
     fn drop(&mut self) {
+        self.stores.cancel_details(self.key);
         if let Some(bounds) = self.last_bounds {
             update_ui_settings(|settings| {
                 settings.details_bounds = Some(bounds);
@@ -6503,7 +6426,10 @@ impl DetailsView {
                 if this.update(&mut *cx, |this, cx| {
                     let settings = load_settings();
                     let mut dirty = false;
-                    let generation = this.stores.details.load().generation;
+                    let generation = this
+                        .stores
+                        .detail_generation
+                        .load(std::sync::atomic::Ordering::Relaxed);
                     if generation != this.last_render_generation {
                         this.last_render_generation = generation;
                         dirty = true;
@@ -6553,12 +6479,9 @@ impl DetailsView {
             }
         });
         let initial_record = stores.processes.load().find(key).cloned();
-        let initial_details = captured.or_else(|| {
-            let details = stores.details.load_full();
-            (details.key == key && details.generation > 0).then(|| (*details).clone())
-        }).or_else(|| Some(uninformer_model::ProcessDetails::not_captured(
-            "Not captured before exit",
-        )));
+        let initial_details = captured
+            .or_else(|| stores.details_cache.load().get(&key).cloned())
+            .or_else(|| Some(uninformer_model::ProcessDetails::loading()));
         Self {
             key,
             stores,

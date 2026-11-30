@@ -45,6 +45,7 @@ fn no_process_namespace_in_sources() {
         "uninformer-platform-macos",
         "uninformer-platform-linux",
         "uninformer-sampler",
+        "uninformer-ui",
     ] {
         visit(
             &root.join("crates").join(module).join("src"),
