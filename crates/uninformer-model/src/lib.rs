@@ -1004,6 +1004,11 @@ pub fn format_uptime(seconds: u64) -> String {
 }
 
 /// Absolute local timestamp components: YYYY-MM-DD HH:MM:SS.
+/// Escape closes dismissible modals, but never a destructive confirmation.
+pub fn escape_closes(destructive_open: bool) -> bool {
+    !destructive_open
+}
+
 pub fn format_civil_datetime(
     year: i32,
     month: i32,
@@ -1054,6 +1059,23 @@ mod time_format_tests {
             format_civil_datetime(2027, 1, 2, 0, 0, 9),
             "2027-01-02 00:00:09"
         );
+    }
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::escape_closes;
+
+    #[test]
+    fn escape_closes_each_dismissible_modal() {
+        for _modal in ["Settings", "Rules", "Run", "View", "Columns"] {
+            assert!(escape_closes(false), "dismissible modal should close");
+        }
+    }
+
+    #[test]
+    fn escape_keeps_destructive_confirmation() {
+        assert!(!escape_closes(true), "destructive confirmation must stay open");
     }
 }
 

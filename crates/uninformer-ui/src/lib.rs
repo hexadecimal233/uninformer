@@ -883,10 +883,15 @@ impl Shell {
             })
             .collect();
         process.set_collapsed(collapsed);
-        let process_columns = initial_settings
+        let mut process_columns = initial_settings
             .process_columns
             .clone()
             .unwrap_or_default();
+        if initial_settings.process_cpu_graph {
+            process_columns.visible.insert("cpu-graph".to_string());
+        } else {
+            process_columns.visible.remove("cpu-graph");
+        }
         let seen: HashSet<ProcessKey> = process_table.rows.iter().map(|row| row.key).collect();
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Filter by name, PID, user, state…"));
@@ -1322,7 +1327,6 @@ impl Shell {
     }
 
     fn toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let caps = self.stores.caps.load_full();
         div()
             .flex()
             .flex_row()
@@ -1522,7 +1526,6 @@ impl Shell {
     fn status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let system = self.stores.system.load_full();
         let table = self.stores.processes.load_full();
-        let caps = self.stores.caps.load_full();
         let sample = &system.sample;
         let mem_percent = if sample.mem_total > 0 {
             sample.mem_used as f64 / sample.mem_total as f64 * 100.0
@@ -1817,19 +1820,9 @@ impl Shell {
                     Icon::new(IconName::Lock)
                         .size(px(11.0))
                         .text_color(theme.foreground),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.foreground)
-                        .child("–"),
                 );
         } else if let Some(values) = &cell.spark {
-            if std::env::var_os("UNINFORMER_SPARK_DIAG").is_some() {
-                eprintln!("spark-diag render column={} len={}", column.id, values.len());
-            }
             let values = values.clone();
-            let last = values.last().copied().unwrap_or(0.0);
             let max = values.iter().copied().fold(1.0f32, f32::max).max(1.0);
             let spark = canvas(
                 move |bounds, _window, _cx| (bounds, values.clone(), max),
@@ -1868,7 +1861,6 @@ impl Shell {
                         .text_size(px(12.0))
                         .child(cell.text.clone()),
                 );
-            let _ = last;
         } else {
             let text = div()
                 .overflow_hidden()
@@ -1984,11 +1976,13 @@ impl Shell {
             "escape" => {
                 self.clear_hover();
                 self.context = None;
-                self.rules_open = false;
-                self.settings_open = false;
-                self.run_open = false;
-                self.view_menu_open = false;
-                self.columns_open = false;
+                if uninformer_model::escape_closes(self.confirm.is_some()) {
+                    self.rules_open = false;
+                    self.settings_open = false;
+                    self.run_open = false;
+                    self.view_menu_open = false;
+                    self.columns_open = false;
+                }
                 cx.notify();
             }
             "r" if event.keystroke.modifiers.platform => {
@@ -2052,7 +2046,6 @@ impl Render for Shell {
         let columns_open = self.columns_open;
         let confirm_open = self.confirm.is_some();
         let peek_open = self.peek_open;
-        let peek_height = self.peek_height;
         div()
             .size_full()
             .relative()
@@ -2133,6 +2126,7 @@ const PROCESS_COLUMN_CATALOG: &[ColumnDef] = &[
     ColumnDef { id: "gid", label: "GID", group: "Process", width: 54.0, right: true, default_visible: false },
     ColumnDef { id: "state", label: "State", group: "Process", width: 76.0, right: false, default_visible: true },
     ColumnDef { id: "cpu", label: "CPU", group: "CPU", width: 92.0, right: true, default_visible: true },
+    ColumnDef { id: "cpu-graph", label: "CPU graph", group: "CPU", width: 90.0, right: false, default_visible: false },
     ColumnDef { id: "cpu-time", label: "CPU time", group: "CPU", width: 82.0, right: true, default_visible: false },
     ColumnDef { id: "user-time", label: "User time", group: "CPU", width: 82.0, right: true, default_visible: false },
     ColumnDef { id: "system-time", label: "System time", group: "CPU", width: 86.0, right: true, default_visible: false },
@@ -2281,6 +2275,7 @@ fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
             },
             None => UiCell::text(record.cpu_label(), Tone::Normal),
         },
+        "cpu-graph" => UiCell::text(String::new(), Tone::Muted),
         "cpu-time" => UiCell::text(format_duration_ns(record.cpu_time_ns), Tone::Muted),
         "user-time" => UiCell::text(format_duration_ns(record.user_time_ns), Tone::Muted),
         "system-time" => UiCell::text(format_duration_ns(record.system_time_ns), Tone::Muted),
@@ -2530,23 +2525,15 @@ fn build_process_page(shell: &Shell) -> PageData {
             .map(|column| process_cell(column.id, record, now_secs))
             .collect();
         if show_cpu_graph {
-            if let Some(cpu_index) = PROCESS_COLUMN_CATALOG
+            if let Some(graph_index) = PROCESS_COLUMN_CATALOG
                 .iter()
-                .position(|column| column.id == "cpu")
+                .position(|column| column.id == "cpu-graph")
             {
-                if let Some(cell) = cells.get_mut(cpu_index) {
+                if let Some(cell) = cells.get_mut(graph_index) {
                     cell.spark = shell
                         .spark_history
                         .get(&record.key)
                         .map(|values| values.iter().copied().collect());
-                    if std::env::var_os("UNINFORMER_SPARK_DIAG").is_some() {
-                        eprintln!(
-                            "spark-assign pid={} history={} spark={:?}",
-                            record.key.pid,
-                            shell.spark_history.get(&record.key).map(|v| v.len()).unwrap_or(0),
-                            cell.spark.as_ref().map(|v| v.len())
-                        );
-                    }
                 }
             }
         }
@@ -3202,6 +3189,10 @@ impl Shell {
     }
 
     fn toggle_column(&mut self, id: &str) {
+        if id == "cpu-graph" {
+            let enabled = !self.process_columns.visible.contains(id);
+            update_ui_settings(|settings| settings.process_cpu_graph = enabled);
+        }
         if self.process_columns.visible.contains(id) {
             let visible_count = self.process_columns.visible.len();
             if visible_count > 1 {
@@ -4375,7 +4366,8 @@ impl Shell {
                     )
                     .child(
                         Button::new(ElementId::Name(format!("col-up-{}", id_click).into()))
-                            .label("↑")
+                            .icon(Icon::new(IconName::ArrowUp).size(px(14.0)))
+                            .tooltip("Move column up")
                             .compact()
                             .ghost()
 
@@ -4388,7 +4380,8 @@ impl Shell {
                     )
                     .child(
                         Button::new(ElementId::Name(format!("col-down-{}", id_click).into()))
-                            .label("↓")
+                            .icon(Icon::new(IconName::ArrowDown).size(px(14.0)))
+                            .tooltip("Move column down")
                             .compact()
                             .ghost()
 
@@ -4801,13 +4794,15 @@ impl Shell {
                             .child(div().flex_1())
                             .child(
                                 Button::new(ElementId::Name(format!("settings-tray-up-{}", metric.key()).into()))
-                                    .label("↑")
+                                    .icon(Icon::new(IconName::ArrowUp).size(px(14.0)))
+                                    .tooltip("Move up")
                                     .compact()
                                     .on_click(cx.listener(move |this, _, _, cx| this.move_tray_metric(metric_id, -1, cx))),
                             )
                             .child(
                                 Button::new(ElementId::Name(format!("settings-tray-down-{}", metric.key()).into()))
-                                    .label("↓")
+                                    .icon(Icon::new(IconName::ArrowDown).size(px(14.0)))
+                                    .tooltip("Move down")
                                     .compact()
                                     .on_click(cx.listener(move |this, _, _, cx| this.move_tray_metric(metric_id, 1, cx))),
                             ),
@@ -5109,7 +5104,7 @@ impl Shell {
                         .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                 );
                 let caps = self.stores.caps.load_full();
-                content = content.child(
+                        content = content.child(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
@@ -6437,10 +6432,6 @@ impl DetailsView {
                 if this.update(&mut *cx, |this, cx| {
                     let settings = load_settings();
                     let mut dirty = false;
-                    if this.charts.range != settings.details_range {
-                        this.charts.range = settings.details_range;
-                        dirty = true;
-                    }
                     let generation = this.stores.details.load().generation;
                     if generation != this.last_render_generation {
                         this.last_render_generation = generation;
@@ -6677,7 +6668,6 @@ impl Render for DetailsView {
                 .into_any_element();
         };
         self.sample_history(&record);
-        let exited = self.exited_at.is_some();
         let mut tabs = div()
             .flex()
             .flex_row()
@@ -6782,7 +6772,7 @@ impl Render for DetailsView {
             .child(div().flex_1())
             .child(self.range_buttons(cx));
         let summary_height = self.summary_height;
-        let summary_splitter = div()
+        let _summary_splitter = div()
             .id("details-splitter")
             .w_full()
             .h(px(5.0))
@@ -6823,7 +6813,7 @@ impl Render for DetailsView {
                         .child(value),
                 )
         };
-        let summary = div()
+        let _summary = div()
             .h(px(summary_height))
             .min_h(px(summary_height))
             .max_h(px(summary_height))
@@ -7558,10 +7548,6 @@ impl MonitorView {
                 if this.update(&mut *cx, |this, cx| {
                     let settings = load_settings();
                     let mut dirty = false;
-                    if this.charts.range != settings.details_range {
-                        this.charts.range = settings.details_range;
-                        dirty = true;
-                    }
                     let generation = this.stores.details.load().generation;
                     if generation != this.last_render_generation {
                         this.last_render_generation = generation;
@@ -9383,7 +9369,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         .iter()
         .filter(|disk| disk.mount.reason() != Some("Physical disk (not a mount)"))
         .collect();
-    for (index, disk) in physical.iter().enumerate() {
+    for (_index, disk) in physical.iter().enumerate() {
         let history_pair = view.disk_history.get(&disk.device).cloned().unwrap_or_default();
         let read: Vec<f32> = history_pair.iter().map(|(read, _)| *read).collect();
         let write: Vec<f32> = history_pair.iter().map(|(_, write)| *write).collect();
