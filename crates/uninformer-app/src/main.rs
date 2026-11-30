@@ -3,6 +3,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use uninformer_platform::Platform;
+mod helper;
+
 use uninformer_sampler::start;
 
 struct InstanceGuard {
@@ -83,6 +85,8 @@ fn main() -> anyhow::Result<()> {
     let platform: Box<dyn Platform> = Box::new(uninformer_platform_linux::LinuxPlatform::new());
 
     let sampler = start(platform);
+    let helper_actions = helper::spawn(sampler.stores.clone());
+    uninformer_ui::set_helper_actions(helper_actions);
     // The landing surface is the process list. Wait briefly for the first
     // process snapshot so the table is born with real rows rather than an
     // empty placeholder that later has to be replaced.

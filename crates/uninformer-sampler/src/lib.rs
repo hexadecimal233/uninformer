@@ -9,10 +9,30 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use uninformer_model::{
-    CapabilitySet, DiskSnapshot, GpuSnapshot, HistoryData, NetworkSnapshot, NpuSnapshot,
-    ProcessDetails, ProcessKey, ProcessTable, SensorSnapshot, ServiceSnapshot, SystemSnapshot,
+    CapabilitySet, DiskSnapshot, FieldState, GpuSnapshot, HistoryData, NetworkSnapshot, NpuSnapshot,
+    HelperSnapshot, ProcessDetails, ProcessKey, ProcessRecord, ProcessTable, SensorSnapshot, ServiceSnapshot,
+    SystemSnapshot, ThreadRecord,
 };
 use uninformer_platform::Platform;
+
+/// Privileged operations that fall back to the helper when direct access is
+/// denied. Implemented by the app; absent until the helper connects.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HelperTaskSample {
+    pub user_time_ns: u64,
+    pub system_time_ns: u64,
+    pub resident_bytes: u64,
+    pub virtual_bytes: u64,
+    pub thread_count: u32,
+}
+
+pub trait HelperOps: Send + Sync {
+    fn task_threads(&self, pid: u32, start: u64) -> Result<Vec<ThreadRecord>, String>;
+    fn task_info(&self, pid: u32, start: u64) -> Result<HelperTaskSample, String>;
+    fn smart(&self, device: &str) -> Result<String, String>;
+    fn smc_write(&self, key: &str, data: &[u8]) -> Result<(), String>;
+    fn launchd_action(&self, action: &str, label: &str) -> Result<i32, String>;
+}
 
 static INTERVAL_MS: AtomicU64 = AtomicU64::new(1000);
 static HISTORY_CAPACITY: AtomicU64 = AtomicU64::new(3600);
@@ -23,6 +43,78 @@ pub fn set_interval_ms(ms: u64) {
 
 pub fn set_history_capacity(samples: u64) {
     HISTORY_CAPACITY.store(samples.clamp(60, 86_400), Ordering::Relaxed);
+}
+
+fn fill_process_cpu_from_helper(
+    rows: &mut [ProcessRecord],
+    stores: &Stores,
+    previous: &mut std::collections::HashMap<ProcessKey, (Instant, u64)>,
+    cores: f64,
+) {
+    let guard = stores.helper_ops.load();
+    let Some(ops) = guard.as_ref().clone() else {
+        return;
+    };
+    let now = Instant::now();
+    for row in rows.iter_mut() {
+        if row.cpu_unavailable.is_none() {
+            continue;
+        }
+        let Ok(sample) = ops.task_info(row.key.pid, row.key.start) else {
+            continue;
+        };
+        let total = sample.user_time_ns.saturating_add(sample.system_time_ns);
+        if let Some((at, last)) = previous.get(&row.key) {
+            let elapsed = now.duration_since(*at).as_secs_f64();
+            if elapsed > 0.0 && total >= *last {
+                let used = (total - last) as f64 / 1_000_000_000.0;
+                let per_core = used / elapsed * 100.0;
+                row.cpu_per_core_percent = per_core as f32;
+                row.cpu_percent = (per_core / cores) as f32;
+            }
+        }
+        previous.insert(row.key, (now, total));
+        row.cpu_time_ns = total;
+        row.user_time_ns = sample.user_time_ns;
+        row.system_time_ns = sample.system_time_ns;
+        row.memory_bytes = sample.resident_bytes;
+        row.resident_bytes = FieldState::Value(sample.resident_bytes);
+        row.cpu_unavailable = None;
+    }
+}
+
+fn fill_details_from_helper(
+    details: &mut ProcessDetails,
+    ops: Option<Arc<dyn HelperOps>>,
+    key: ProcessKey,
+) {
+    if !matches!(details.threads, FieldState::Unavailable(_)) {
+        return;
+    }
+    let Some(ops) = ops else {
+        return;
+    };
+    if let Ok(threads) = ops.task_threads(key.pid, key.start) {
+        details.threads = FieldState::Value(threads);
+    }
+}
+
+fn fill_disk_smart(snapshot: &mut DiskSnapshot, ops: Option<Arc<dyn HelperOps>>) {
+    let Some(ops) = ops else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for disk in &mut snapshot.disks {
+        if !matches!(disk.smart, FieldState::Unavailable(_)) {
+            continue;
+        }
+        if !seen.insert(disk.device.clone()) {
+            continue;
+        }
+        if let Ok(text) = ops.smart(&disk.device) {
+            disk.smart = FieldState::Value(text);
+        }
+    }
 }
 
 fn watchdog_missed(last: u64, now: u64) -> bool {
@@ -85,6 +177,8 @@ pub struct Stores {
     pub details: ArcSwap<ProcessDetails>,
     pub detail_request: ArcSwap<Option<ProcessKey>>,
     pub caps: ArcSwap<CapabilitySet>,
+    pub helper: ArcSwap<HelperSnapshot>,
+    pub helper_ops: ArcSwap<Option<Arc<dyn HelperOps>>>,
     ticker: Ticker,
 }
 
@@ -105,6 +199,8 @@ impl Stores {
             details: ArcSwap::from_pointee(ProcessDetails::default()),
             detail_request: ArcSwap::from_pointee(None),
             caps: ArcSwap::from_pointee(caps),
+            helper: ArcSwap::from_pointee(HelperSnapshot::default()),
+            helper_ops: ArcSwap::from_pointee(None),
             ticker: Ticker::default(),
         }
     }
@@ -181,9 +277,15 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             .name("uninformer-process-sampler".into())
             .spawn(move || {
                 let mut generation = 0u64;
+                let mut helper_cpu: std::collections::HashMap<ProcessKey, (Instant, u64)> =
+                    std::collections::HashMap::new();
+                let cores = std::thread::available_parallelism()
+                    .map(|n| n.get() as f64)
+                    .unwrap_or(1.0);
                 while !process_stop.load(Ordering::Relaxed) {
                     let started = Instant::now();
-                    let rows = process_source.sample(started);
+                    let mut rows = process_source.sample(started);
+                    fill_process_cpu_from_helper(&mut rows, &process_stores, &mut helper_cpu, cores);
                     generation = generation.wrapping_add(1);
                     let mut table = ProcessTable {
                         generation,
@@ -331,12 +433,20 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
     {
         let mut source = platform.disk_source();
         let store_stores = stores.clone();
+        let disk_ops = stores.clone();
         spawn_snapshot_thread(
             &mut threads,
             &stop,
             "uninformer-disk-sampler",
             Duration::from_secs(2),
-            move || source.sample(),
+            move || {
+                let mut snapshot = source.sample();
+                fill_disk_smart(
+                    &mut snapshot,
+                    disk_ops.helper_ops.load().as_ref().clone(),
+                );
+                snapshot
+            },
             move |value| store_stores.disks.store(Arc::new(value)),
             |value: &mut DiskSnapshot| value.generation = value.generation.wrapping_add(1),
             stores.clone(),
@@ -402,6 +512,11 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                     if let Some(key) = requested {
                         let started = Instant::now();
                         let mut details = detail_platform.process_details(key);
+                        fill_details_from_helper(
+                            &mut details,
+                            detail_stores.helper_ops.load().as_ref().clone(),
+                            key,
+                        );
                         generation = generation.wrapping_add(1);
                         details.generation = generation;
                         details.sampled_at = Instant::now();
@@ -490,5 +605,91 @@ mod watchdog_tests {
     fn watchdog_fires_only_when_the_beat_is_unchanged() {
         assert!(watchdog_missed(7, 7));
         assert!(!watchdog_missed(7, 8));
+    }
+}
+
+#[cfg(test)]
+mod helper_fallback_tests {
+    use super::*;
+    use uninformer_model::{DiskRecord, FieldState, ProcessKey, ProcessRecord, ProcessState};
+
+    struct FakeOps {
+        threads: Vec<ThreadRecord>,
+    }
+
+    impl HelperOps for FakeOps {
+        fn task_threads(&self, _pid: u32, _start: u64) -> Result<Vec<ThreadRecord>, String> {
+            Ok(self.threads.clone())
+        }
+        fn task_info(&self, _pid: u32, _start: u64) -> Result<HelperTaskSample, String> {
+            Ok(HelperTaskSample {
+                user_time_ns: 100,
+                system_time_ns: 50,
+                resident_bytes: 4096,
+                virtual_bytes: 8192,
+                thread_count: 2,
+            })
+        }
+        fn smart(&self, device: &str) -> Result<String, String> {
+            Ok(format!("SMART {device}: healthy"))
+        }
+        fn smc_write(&self, _key: &str, _data: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn launchd_action(&self, _action: &str, _label: &str) -> Result<i32, String> {
+            Ok(0)
+        }
+    }
+
+    fn thread(id: u64) -> ThreadRecord {
+        ThreadRecord {
+            id,
+            name: FieldState::Unavailable("test".into()),
+            state: ProcessState::Running,
+            user_time_ns: 10,
+            system_time_ns: 5,
+            cpu_percent: 0.0,
+            priority: 0,
+        }
+    }
+
+    #[test]
+    fn denied_threads_are_filled_from_the_helper() {
+        let mut details = ProcessDetails::default();
+        details.threads = FieldState::Unavailable("permission denied".into());
+        let ops: Arc<dyn HelperOps> = Arc::new(FakeOps { threads: vec![thread(7)] });
+        fill_details_from_helper(&mut details, Some(ops), ProcessKey { pid: 1, start: 2 });
+        match details.threads {
+            FieldState::Value(rows) => assert_eq!(rows.len(), 1),
+            other => panic!("expected helper threads, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn smart_is_filled_only_when_direct_access_is_denied() {
+        let mut disk = DiskRecord {
+            device: "disk0".into(),
+            mount: FieldState::Value("Physical disk".into()),
+            filesystem: FieldState::Value("APFS".into()),
+            total_bytes: FieldState::Value(0),
+            used_bytes: FieldState::Value(0),
+            free_bytes: FieldState::Value(0),
+            read_bps: FieldState::Value(0.0),
+            write_bps: FieldState::Value(0.0),
+            model: FieldState::Value("Test".into()),
+            media: FieldState::Value("SSD".into()),
+            interconnect: FieldState::Value("PCIe".into()),
+            internal: Some(true),
+            removable: Some(false),
+            smart: FieldState::Unavailable("SMART requires the privileged helper".into()),
+        };
+        let mut snapshot = DiskSnapshot { disks: vec![disk.clone()], ..DiskSnapshot::default() };
+        let ops: Arc<dyn HelperOps> = Arc::new(FakeOps { threads: Vec::new() });
+        fill_disk_smart(&mut snapshot, Some(ops));
+        assert!(matches!(snapshot.disks[0].smart, FieldState::Value(_)));
+        disk.smart = FieldState::Value("direct".into());
+        let mut snapshot = DiskSnapshot { disks: vec![disk.clone()], ..DiskSnapshot::default() };
+        fill_disk_smart(&mut snapshot, None);
+        assert!(matches!(snapshot.disks[0].smart, FieldState::Value(_)));
     }
 }

@@ -52,6 +52,23 @@ const CHART_RANGE_OPTIONS: [(u64, &str); 4] = [
     (3600, "1h"),
 ];
 
+static HELPER_ACTIONS: std::sync::OnceLock<std::sync::mpsc::Sender<uninformer_model::HelperAction>> =
+    std::sync::OnceLock::new();
+
+pub fn set_helper_actions(sender: std::sync::mpsc::Sender<uninformer_model::HelperAction>) {
+    let _ = HELPER_ACTIONS.set(sender);
+}
+
+fn uninformer_ui_send_helper(kind: uninformer_model::HelperActionKind) {
+    let _ = send_helper_action(kind);
+}
+
+pub fn send_helper_action(kind: uninformer_model::HelperActionKind) -> bool {
+    HELPER_ACTIONS
+        .get()
+        .is_some_and(|sender| sender.send(uninformer_model::HelperAction { kind }).is_ok())
+}
+
 pub fn run(handle: SamplerHandle) -> anyhow::Result<()> {
     let handle = Arc::new(handle);
     let startup_settings = load_settings();
@@ -936,7 +953,7 @@ impl Shell {
                 shell.settings_tab = std::env::var("UNINFORMER_SETTINGS_TAB")
                     .ok()
                     .and_then(|value| value.parse().ok())
-                    .filter(|tab| *tab <= 6)
+                    .filter(|tab| *tab <= 7)
                     .unwrap_or(0);
             }
             _ => {}
@@ -1302,7 +1319,7 @@ impl Shell {
                 div()
                     .text_size(px(12.0))
                     .text_color(cx.theme().colors.muted_foreground)
-                    .child(format!("helper: {}", caps.helper_label())),
+                    .child(self.stores.helper.load_full().state.chip()),
             )
             .child(Input::new(&self.input).small().w(px(280.0)))
             .into_any_element()
@@ -1411,7 +1428,7 @@ impl Shell {
             .flex_shrink_0()
             .children(notice)
             .child(div().child(if self.paused { "PAUSED" } else { "LIVE" }))
-            .child(div().child(caps.helper_label()));
+            .child(div().child(self.stores.helper.load_full().state.chip()));
         div()
             .flex()
             .flex_row()
@@ -4254,7 +4271,7 @@ impl Shell {
 
     fn settings_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().colors;
-        let tabs = ["General", "Appearance", "Tray", "Columns", "Charts", "Statistics", "About"];
+        let tabs = ["General", "Appearance", "Tray", "Columns", "Charts", "Statistics", "Helper", "About"];
         let mut sidebar = div().flex().flex_col().gap_1().w(px(150.0)).flex_shrink_0();
         for (index, label) in tabs.iter().enumerate() {
             let active = index == self.settings_tab;
@@ -4628,6 +4645,166 @@ impl Shell {
                         })),
                 );
             }
+            6 => {
+                let helper = self.stores.helper.load_full();
+                let state = helper.state;
+                let connected = matches!(state, uninformer_model::HelperState::Connected { .. });
+                content = content.child(section_label("Privileged helper", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(state.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(helper.status_detail.clone()),
+                        ),
+                );
+                if !helper.remedy.is_empty() {
+                    content = content.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(helper.remedy.clone()),
+                    );
+                }
+                let can_install = matches!(
+                    state,
+                    uninformer_model::HelperState::NotInstalled | uninformer_model::HelperState::Denied
+                );
+                let can_approve = matches!(state, uninformer_model::HelperState::RequiresApproval);
+                let can_uninstall = !matches!(state, uninformer_model::HelperState::NotInstalled);
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            Button::new("helper-install")
+                                .label("Install helper")
+                                .compact()
+                                .opacity(if can_install { 1.0 } else { 0.4 })
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    if can_install {
+                                        uninformer_ui_send_helper(uninformer_model::HelperActionKind::Install);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("helper-approve")
+                                .label("Open approval")
+                                .compact()
+                                .opacity(if can_approve { 1.0 } else { 0.4 })
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    if can_approve {
+                                        uninformer_ui_send_helper(uninformer_model::HelperActionKind::Approve);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("helper-uninstall")
+                                .label("Uninstall")
+                                .compact()
+                                .opacity(if can_uninstall { 1.0 } else { 0.4 })
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    if can_uninstall {
+                                        uninformer_ui_send_helper(uninformer_model::HelperActionKind::Uninstall);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("helper-refresh")
+                                .label("Refresh")
+                                .compact()
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    uninformer_ui_send_helper(uninformer_model::HelperActionKind::Refresh);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                content = content.child(section_label("Capabilities", theme));
+                if helper.capabilities.is_empty() {
+                    content = content.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(if connected {
+                                "Connected, but the helper reported no operations."
+                            } else {
+                                "No capability probe yet; install and approve the helper, then Refresh."
+                            }),
+                    );
+                }
+                for cap in &helper.capabilities {
+                    let tone = if cap.available { theme.success } else { theme.muted_foreground };
+                    let mut row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border);
+                    row = row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h(px(22.0))
+                            .gap_2()
+                            .child(div().w(px(150.0)).text_size(px(12.0)).child(cap.label.clone()))
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .text_size(px(11.0))
+                                    .text_color(tone)
+                                    .child(cap.state.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(cap.detail.clone()),
+                            ),
+                    );
+                    for source in &cap.sources {
+                        row = row.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .h(px(20.0))
+                                .gap_2()
+                                .pl(px(14.0))
+                                .text_size(px(10.0))
+                                .text_color(theme.muted_foreground)
+                                .child(div().w(px(136.0)).child(source.source.clone()))
+                                .child(div().w(px(90.0)).child(source.state.clone()))
+                                .child(div().flex_1().child(source.detail.clone())),
+                        );
+                    }
+                    content = content.child(row);
+                }
+                if !helper.notes.is_empty() {
+                    content = content.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(helper.notes.join(" · ")),
+                    );
+                }
+            }
             _ => {
                 content = content.child(section_label("Uninformer", theme));
                 content = content.child(
@@ -4976,7 +5153,14 @@ fn apply_process_action(
     };
     match this.stores.platform.process_action(key, action) {
         Ok(()) => this.set_notice("Action completed", Tone::Success, cx),
-        Err(error) => this.set_notice(error, Tone::Danger, cx),
+        Err(error) => {
+            let helper = this.stores.helper.load_full();
+            let message = match helper_remedy(&helper, &error) {
+                Some(remedy) => format!("{error} — {}", remedy),
+                None => error,
+            };
+            this.set_notice(message, Tone::Danger, cx);
+        }
     }
 }
 
@@ -6131,6 +6315,46 @@ fn section_message(message: &str, tone: Tone, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+fn helper_remedy(helper: &uninformer_model::HelperSnapshot, reason: &str) -> Option<String> {
+    let lower = reason.to_lowercase();
+    let privileged = ["permission", "denied", "not permitted", "root", "privileged", "entitlement"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if !privileged {
+        return None;
+    }
+    match helper.state {
+        uninformer_model::HelperState::Connected { .. } => {
+            if helper.remedy.is_empty() {
+                None
+            } else {
+                Some(helper.remedy.clone())
+            }
+        }
+        _ if helper.remedy.is_empty() => None,
+        _ => Some(helper.remedy.clone()),
+    }
+}
+
+fn details_unavailable(view: &DetailsView, reason: &str, cx: &mut Context<DetailsView>) -> AnyElement {
+    let helper = view.stores.helper.load_full();
+    match helper_remedy(&helper, reason) {
+        Some(remedy) => div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_message(reason, Tone::Warning, cx))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(cx.theme().colors.muted_foreground)
+                    .child(format!("{} — {}", helper.state.label(), remedy)),
+            )
+            .into_any_element(),
+        None => section_message(reason, Tone::Warning, cx),
+    }
+}
+
 fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
     let Some(record) = view.record() else {
         return section_message("Process exited", Tone::Muted, cx);
@@ -6333,7 +6557,7 @@ fn details_threads(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
                 cx,
             )
         }
-        FieldState::Unavailable(reason) => section_message(reason, Tone::Warning, cx),
+        FieldState::Unavailable(reason) => details_unavailable(view, reason, cx),
     }
 }
 
@@ -6365,7 +6589,7 @@ fn details_modules(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
                 cx,
             )
         }
-        FieldState::Unavailable(reason) => section_message(reason, Tone::Warning, cx),
+        FieldState::Unavailable(reason) => details_unavailable(view, reason, cx),
     }
 }
 
@@ -6385,7 +6609,7 @@ fn details_handles(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
                 cx,
             )
         }
-        FieldState::Unavailable(reason) => section_message(reason, Tone::Warning, cx),
+        FieldState::Unavailable(reason) => details_unavailable(view, reason, cx),
     }
 }
 
@@ -6429,7 +6653,7 @@ fn details_network(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
                 cx,
             )
         }
-        FieldState::Unavailable(reason) => section_message(reason, Tone::Warning, cx),
+        FieldState::Unavailable(reason) => details_unavailable(view, reason, cx),
     }
 }
 
@@ -6449,7 +6673,7 @@ fn details_memory(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyE
                 cx,
             )
         }
-        FieldState::Unavailable(reason) => section_message(reason, Tone::Warning, cx),
+        FieldState::Unavailable(reason) => details_unavailable(view, reason, cx),
     }
 }
 
@@ -6480,7 +6704,7 @@ fn details_environment(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
                 cx,
             )
         }
-        FieldState::Unavailable(reason) => section_message(reason, Tone::Warning, cx),
+        FieldState::Unavailable(reason) => details_unavailable(view, reason, cx),
     }
 }
 

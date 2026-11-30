@@ -611,6 +611,112 @@ pub struct SensorSnapshot {
     pub unavailable: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperState {
+    NotInstalled,
+    RequiresApproval,
+    Connected { root: bool },
+    Denied,
+    Unsupported,
+}
+
+impl HelperState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "Not installed",
+            Self::RequiresApproval => "Requires approval",
+            Self::Connected { root: true } => "Connected (root)",
+            Self::Connected { root: false } => "Connected",
+            Self::Denied => "Denied",
+            Self::Unsupported => "Unsupported",
+        }
+    }
+
+    pub fn chip(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "helper: not installed",
+            Self::RequiresApproval => "helper: approval needed",
+            Self::Connected { root: true } => "helper: connected (root)",
+            Self::Connected { root: false } => "helper: connected",
+            Self::Denied => "helper: denied",
+            Self::Unsupported => "helper: unsupported",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperCapabilityRow {
+    pub op: String,
+    pub label: String,
+    pub state: String,
+    pub available: bool,
+    pub detail: String,
+    pub sources: Vec<HelperSourceRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperSourceRow {
+    pub source: String,
+    pub state: String,
+    pub detail: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperSnapshot {
+    pub state: HelperState,
+    pub protocol: Option<u16>,
+    pub helper_version: String,
+    pub root: bool,
+    pub endpoint_security_entitled: bool,
+    pub capabilities: Vec<HelperCapabilityRow>,
+    pub notes: Vec<String>,
+    pub status_detail: String,
+    pub remedy: String,
+    pub updated_at: Option<Instant>,
+}
+
+impl Default for HelperSnapshot {
+    fn default() -> Self {
+        Self {
+            state: HelperState::NotInstalled,
+            protocol: None,
+            helper_version: String::new(),
+            root: false,
+            endpoint_security_entitled: false,
+            capabilities: Vec::new(),
+            notes: Vec::new(),
+            status_detail: "Privileged helper is not connected".to_string(),
+            remedy: "Install the helper from Settings → Helper, then approve it in Login Items.".to_string(),
+            updated_at: None,
+        }
+    }
+}
+
+impl HelperSnapshot {
+    pub fn capability(&self, op: &str) -> Option<&HelperCapabilityRow> {
+        self.capabilities.iter().find(|row| row.op == op)
+    }
+
+    pub fn can(&self, op: &str) -> bool {
+        matches!(self.state, HelperState::Connected { .. })
+            && self.capability(op).is_some_and(|row| row.available)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperActionKind {
+    Install,
+    Uninstall,
+    Approve,
+    Refresh,
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperAction {
+    pub kind: HelperActionKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct CapabilitySet {
     pub helper_installed: bool,
