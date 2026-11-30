@@ -113,7 +113,6 @@ impl Smc {
             return Err("IOServiceMatching(AppleSMC) returned NULL".to_string());
         };
         let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
-        let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
         let service: io_object_t =
             unsafe { IOServiceGetMatchingService(kIOMainPortDefault, Some(matching)) };
         if service == 0 {

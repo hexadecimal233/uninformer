@@ -3209,17 +3209,18 @@ mod iokit {
             if driver == 0 {
                 break;
             }
-            let (read_bytes, write_bytes) = match property(driver, "Statistics")
-                .and_then(|value| value.downcast_ref::<CFDictionary>().map(|value| value as *const CFDictionary))
-            {
-                Some(statistics) => unsafe {
+            let statistics = property(driver, "Statistics");
+            let statistics = statistics
+                .as_ref()
+                .and_then(|value| value.downcast_ref::<CFDictionary>());
+            let (read_bytes, write_bytes) = statistics
+                .map(|statistics| {
                     (
-                        cf_number(&*statistics, "Bytes (Read)").unwrap_or(0) as u64,
-                        cf_number(&*statistics, "Bytes (Write)").unwrap_or(0) as u64,
+                        cf_number(statistics, "Bytes (Read)").unwrap_or(0) as u64,
+                        cf_number(statistics, "Bytes (Write)").unwrap_or(0) as u64,
                     )
-                },
-                None => (0, 0),
-            };
+                })
+                .unwrap_or((0, 0));
             let model = property_string(driver, "Product Name")
                 .or_else(|| property_string(driver, "Device Name"));
             let interconnect = property_string(driver, "Physical Interconnect")
