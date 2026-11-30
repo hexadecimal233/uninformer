@@ -31,7 +31,18 @@ use uninformer_tray::{
     TrayCommand, TrayDisplayMode, TrayHandle, TrayItemConfig, TrayMetric, TrayUpdate,
 };
 
-const ROW_HEIGHT: f32 = 20.0;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+static UI_ROW_HEIGHT: AtomicU32 = AtomicU32::new(20);
+static UI_FONT_SIZE: AtomicU32 = AtomicU32::new(12);
+
+fn row_height() -> f32 {
+    UI_ROW_HEIGHT.load(AtomicOrdering::Relaxed) as f32
+}
+
+fn ui_font_size() -> f32 {
+    UI_FONT_SIZE.load(AtomicOrdering::Relaxed) as f32
+}
 const HEADER_HEIGHT: f32 = 22.0;
 const CHART_RANGE_OPTIONS: [(u64, &str); 4] = [
     (60, "1m"),
@@ -339,6 +350,8 @@ struct UiSettings {
     refresh_ms: u64,
     history_samples: u64,
     decimal_units: bool,
+    density: String,
+    font_size: u32,
     peek_visible: bool,
     peek_height: f32,
     details_summary_height: f32,
@@ -372,6 +385,8 @@ impl Default for UiSettings {
             refresh_ms: 1000,
             history_samples: 3600,
             decimal_units: false,
+            density: "normal".to_string(),
+            font_size: 12,
             peek_visible: false,
             peek_height: 190.0,
             details_summary_height: 132.0,
@@ -546,6 +561,8 @@ fn load_settings() -> UiSettings {
             "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(1000).clamp(250, 60_000),
             "history_samples" => settings.history_samples = value.trim().parse().unwrap_or(3600).clamp(60, 86_400),
             "decimal_units" => settings.decimal_units = value.trim() == "true",
+            "density" => settings.density = if value.trim() == "compact" { "compact".into() } else { "normal".into() },
+            "font_size" => settings.font_size = value.trim().parse().unwrap_or(12).clamp(10, 14),
             "statistics_rail_width" => {
                 settings.statistics_rail_width = value
                     .trim()
@@ -633,6 +650,8 @@ fn save_settings(settings: &UiSettings) {
         "decimal_units={}\n",
         if settings.decimal_units { "true" } else { "false" }
     ));
+    contents.push_str(&format!("density={}\n", settings.density));
+    contents.push_str(&format!("font_size={}\n", settings.font_size));
     contents.push_str(&format!(
         "peek_visible={}\n",
         if settings.peek_visible { "true" } else { "false" }
@@ -767,6 +786,11 @@ impl Shell {
         uninformer_sampler::set_interval_ms(initial_settings.refresh_ms);
         uninformer_sampler::set_history_capacity(initial_settings.history_samples);
         uninformer_model::set_decimal_units(initial_settings.decimal_units);
+        UI_ROW_HEIGHT.store(
+            if initial_settings.density == "compact" { 18 } else { 21 },
+            AtomicOrdering::Relaxed,
+        );
+        UI_FONT_SIZE.store(initial_settings.font_size, AtomicOrdering::Relaxed);
         let process_table = stores.processes.load_full();
         let mut process = ProcessTableDelegate::new((*process_table).clone(), stores.caps.load_full());
         process.set_tree_mode(initial_settings.tree_mode);
@@ -1335,7 +1359,12 @@ impl Shell {
         } else {
             0.0
         };
-        let process_cpu_sum: f32 = table.rows.iter().map(|row| row.cpu_percent).sum();
+        let process_cpu_sum: f32 = table
+            .rows
+            .iter()
+            .filter(|row| row.cpu_unavailable.is_none())
+            .map(|row| row.cpu_percent)
+            .sum();
         let items = [
             format!("CPU {:.1}%", sample.cpu_percent),
             format!(
@@ -1441,7 +1470,7 @@ impl Shell {
                 .child(header)
                 .child(body);
             if fixed {
-                block = block.h(px((count as f32 * ROW_HEIGHT + HEADER_HEIGHT + 18.0).min(180.0)));
+                block = block.h(px((count as f32 * row_height() + HEADER_HEIGHT + 18.0).min(180.0)));
             } else {
                 block = block.flex_1();
             }
@@ -1487,14 +1516,14 @@ impl Shell {
         let row_tone = row.tone;
         let mut element = div()
             .id(ElementId::Name(row.target.id.clone().into()))
-            .h(px(ROW_HEIGHT))
+            .h(px(row_height()))
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .text_size(px(12.0))
+            .text_size(px(ui_font_size()))
             .text_color(theme.foreground)
             .when(selected || active, |this| this.bg(theme.table_active))
             .when_some(row_tone.filter(|_| !selected && !active), |this, tone| {
@@ -2117,7 +2146,15 @@ fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
         "uid" => UiCell::text(record.uid.to_string(), Tone::Muted),
         "gid" => UiCell::text(record.gid.to_string(), Tone::Muted),
         "state" => UiCell::text(record.state.label(), state_tone(record.state)),
-        "cpu" => UiCell::text(record.cpu_label(), Tone::Normal),
+        "cpu" => match &record.cpu_unavailable {
+            Some(reason) => UiCell {
+                text: "—".to_string(),
+                tone: Tone::Muted,
+                spark: None,
+                tooltip: Some(reason.clone()),
+            },
+            None => UiCell::text(record.cpu_label(), Tone::Normal),
+        },
         "cpu-time" => UiCell::text(format_duration_ns(record.cpu_time_ns), Tone::Muted),
         "user-time" => UiCell::text(format_duration_ns(record.user_time_ns), Tone::Muted),
         "system-time" => UiCell::text(format_duration_ns(record.system_time_ns), Tone::Muted),
@@ -2732,7 +2769,7 @@ fn table_header(
         .items_center()
         .border_b_1()
         .border_color(theme.border)
-        .text_size(px(12.0))
+        .text_size(px(ui_font_size()))
         .text_color(theme.muted_foreground)
         .on_drag_move(cx.listener(
             |this, event: &DragMoveEvent<ColumnResizeDrag>, _, cx| {
@@ -4367,11 +4404,63 @@ impl Shell {
                                 .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(mode, cx)))
                         })),
                 );
+                content = content.child(section_label("Density", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-density-compact")
+                                .label("Compact rows")
+                                .compact()
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    UI_ROW_HEIGHT.store(18, AtomicOrdering::Relaxed);
+                                    update_ui_settings(|settings| settings.density = "compact".into());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-density-normal")
+                                .label("Normal rows")
+                                .compact()
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    UI_ROW_HEIGHT.store(21, AtomicOrdering::Relaxed);
+                                    update_ui_settings(|settings| settings.density = "normal".into());
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                content = content.child(section_label("Font size", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .children([11u32, 12, 13].into_iter().map(|size| {
+                            Button::new(ElementId::Name(format!("settings-font-{size}").into()))
+                                .label(format!("{size} px"))
+                                .compact()
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    UI_FONT_SIZE.store(size, AtomicOrdering::Relaxed);
+                                    update_ui_settings(|settings| settings.font_size = size);
+                                    cx.notify();
+                                }))
+                        })),
+                );
                 content = content.child(
                     Button::new("settings-reset-appearance")
-                        .label("Reset to System")
+                        .label("Reset appearance")
                         .compact()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_appearance(AppearanceMode::System, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            UI_ROW_HEIGHT.store(21, AtomicOrdering::Relaxed);
+                            UI_FONT_SIZE.store(12, AtomicOrdering::Relaxed);
+                            update_ui_settings(|settings| {
+                                settings.density = "normal".into();
+                                settings.font_size = 12;
+                            });
+                            this.set_appearance(AppearanceMode::System, cx);
+                        })),
                 );
             }
             2 => {
@@ -6169,7 +6258,7 @@ fn table_element(
                 .map(|index| {
                     let mut row = div()
                         .id(("table-row", index))
-                        .h(px(ROW_HEIGHT))
+                        .h(px(row_height()))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -6805,7 +6894,20 @@ impl MonitorView {
                             .text_color(theme.muted_foreground)
                             .child(label.clone()),
                     )
-                    .child(div().flex_1().text_size(px(12.0)).child(value.clone())),
+                    .child({
+                        let (text, tip) = match value.split_once('\u{1}') {
+                            Some((text, tip)) => (text.to_string(), Some(tip.to_string())),
+                            None => (value.clone(), None),
+                        };
+                        let cell = div().flex_1().text_size(px(ui_font_size())).child(text);
+                        match tip {
+                            Some(tip) => cell
+                                .id(ElementId::Name(format!("detail-tip-{}", label).into()))
+                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                .into_any_element(),
+                            None => cell.into_any_element(),
+                        }
+                    }),
             );
         }
         let splitter = div()
@@ -7001,20 +7103,16 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             ("Load".into(), format!("{:.2} {:.2} {:.2}", sample.load1, sample.load5, sample.load15)),
             ("Logical cores".into(), sample.per_core.len().to_string()),
             (
-                "Core mapping".into(),
-                sample.core_kind_source.clone(),
-            ),
-            (
-                "Core kinds".into(),
+                "Cores".into(),
                 if sample.core_kinds_resolved {
                     format!(
-                        "{} super + {} performance + {} efficiency",
-                        sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Super).count(),
+                        "{}P + {}E (verified)\u{1}{}",
                         sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Performance).count(),
-                        sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Efficiency).count()
+                        sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Efficiency).count(),
+                        sample.core_kind_source
                     )
                 } else {
-                    "Unavailable (platform reports no performance levels)".to_string()
+                    format!("Unavailable\u{1}{}", sample.core_kind_source)
                 },
             ),
             (
@@ -7027,11 +7125,11 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             ),
             ("CPU model".into(), sample.cpu_brand.clone()),
             ("Uptime".into(), format_uptime(sample.uptime_secs)),
-            ("Context switches".into(), "Unavailable (no system-wide sample source)".into()),
-            ("Interrupts / DPCs".into(), "Unavailable (POSIX has no DPC accounting)".into()),
-            ("System calls".into(), "Unavailable (no system-wide syscall counter)".into()),
-            ("Sockets / packages".into(), "Unavailable (topology API not sampled)".into()),
-            ("Cache sizes".into(), "Unavailable (not in SystemSample; sysctl hw.perfcache*)".into()),
+            ("Context switches".into(), "Unavailable\u{1}No system-wide context-switch sample source".into()),
+            ("Interrupts".into(), "Unavailable\u{1}POSIX has no interrupt/DPC accounting".into()),
+            ("System calls".into(), "Unavailable\u{1}No system-wide syscall counter".into()),
+            ("Sockets / packages".into(), "Unavailable\u{1}Topology sockets are not sampled".into()),
+            ("Cache sizes".into(), "Unavailable\u{1}hw.perfcache* is not part of SystemSample".into()),
         ],
         unavailable: None,
     });

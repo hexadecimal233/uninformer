@@ -809,6 +809,11 @@ impl ProcessSource for MacProcessSource {
                 let average = (cpu_ns as f64 / 1_000_000_000.0 / age as f64 * 100.0) as f32;
                 cpu_percent = (average / self.logical_cpus as f32).min(100.0);
             }
+            let cpu_unavailable = if task.is_none() && rusage.is_none() {
+                Some("Requires privileged helper".to_string())
+            } else {
+                None
+            };
             let cpu_per_core_percent = cpu_percent * self.logical_cpus as f32;
             next_previous.insert(
                 key,
@@ -897,6 +902,7 @@ impl ProcessSource for MacProcessSource {
                 state: process_state(bsd.pbi_status),
                 cpu_percent,
                 cpu_per_core_percent,
+                cpu_unavailable,
                 cpu_time_ns: cpu_ns,
                 user_time_ns: rusage.map(|r| r.values[0]).unwrap_or(0),
                 system_time_ns: rusage.map(|r| r.values[1]).unwrap_or(0),

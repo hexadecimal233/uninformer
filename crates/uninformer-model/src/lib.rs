@@ -146,6 +146,8 @@ pub struct ProcessRecord {
     pub cpu_percent: f32,
     /// Percent of one logical CPU; may exceed 100 for multithreaded processes.
     pub cpu_per_core_percent: f32,
+    /// Set when CPU time is permission-denied rather than genuinely zero.
+    pub cpu_unavailable: Option<String>,
     pub cpu_time_ns: u64,
     pub user_time_ns: u64,
     pub system_time_ns: u64,

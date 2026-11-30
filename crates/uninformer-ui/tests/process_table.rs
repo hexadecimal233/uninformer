@@ -26,6 +26,7 @@ fn record(pid: u32, ppid: u32, name: &str, cpu: f32, threads: u32) -> ProcessRec
         state: ProcessState::Running,
         cpu_percent: cpu,
         cpu_per_core_percent: cpu,
+        cpu_unavailable: None,
         cpu_time_ns: 1,
         user_time_ns: 1,
         system_time_ns: 0,
