@@ -45,6 +45,9 @@ fn ui_font_size() -> f32 {
     UI_FONT_SIZE.load(AtomicOrdering::Relaxed) as f32
 }
 const HEADER_HEIGHT: f32 = 22.0;
+/// While no window is active the UI is not redrawn; slow the samplers too so
+/// an idle app does not burn CPU producing snapshots nobody is looking at.
+const INACTIVE_REFRESH_MS: u64 = 5_000;
 const CHART_RANGE_OPTIONS: [(u64, &str); 4] = [
     (60, "1m"),
     (300, "5m"),
@@ -835,6 +838,8 @@ struct Shell {
     _column_search_sub: Subscription,
     last_process_generation: u64,
     last_system_generation: u64,
+    window_active: bool,
+    _activation_sub: Subscription,
     detail_windows: HashMap<ProcessKey, AnyWindowHandle>,
     monitor_window: Option<AnyWindowHandle>,
     _task: Task<()>,
@@ -930,6 +935,24 @@ impl Shell {
             }
         });
 
+        let active = window.is_window_active();
+        uninformer_sampler::set_interval_ms(if active {
+            initial_settings.refresh_ms
+        } else {
+            initial_settings.refresh_ms.max(INACTIVE_REFRESH_MS)
+        });
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                uninformer_sampler::set_interval_ms(load_settings().refresh_ms);
+                cx.notify();
+            } else {
+                uninformer_sampler::set_interval_ms(
+                    load_settings().refresh_ms.max(INACTIVE_REFRESH_MS),
+                );
+                window.focus(&this.focus_handle, cx);
+            }
+        });
         let auto_monitor = std::env::var_os("UNINFORMER_SMOKE_MONITOR").is_some();
         let mut shell = Self {
             _sampler: sampler,
@@ -983,6 +1006,8 @@ impl Shell {
             _run_args_sub: run_args_sub,
             last_process_generation: 0,
             last_system_generation: 0,
+            window_active: active,
+            _activation_sub: activation_sub,
             detail_windows: HashMap::new(),
             monitor_window: None,
             _task: task,
@@ -1156,7 +1181,7 @@ impl Shell {
             }
         }
 
-        if dirty {
+        if dirty && self.window_active {
             cx.notify();
         }
     }
@@ -6300,6 +6325,9 @@ struct DetailsView {
     last_bounds: Option<WindowGeometry>,
     summary_height: f32,
     range_open: bool,
+    focus_handle: FocusHandle,
+    window_active: bool,
+    _activation_sub: Subscription,
     _task: Task<()>,
 }
 
@@ -6364,7 +6392,7 @@ impl DetailsView {
                         this.last_render_generation = generation;
                         dirty = true;
                     }
-                    if dirty {
+                    if dirty && this.window_active {
                         cx.notify();
                     }
                 })
@@ -6376,6 +6404,16 @@ impl DetailsView {
         });
         let mut charts = ChartState::new(settings.details_range);
         charts.hidden = settings.hidden_series.clone();
+        let focus_handle = cx.focus_handle();
+        let active = window.is_window_active();
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                cx.notify();
+            } else {
+                window.focus(&this.focus_handle, cx);
+            }
+        });
         Self {
             key,
             stores,
@@ -6389,6 +6427,9 @@ impl DetailsView {
             last_bounds: None,
             summary_height: settings.details_summary_height,
             range_open: false,
+            focus_handle,
+            window_active: active,
+            _activation_sub: activation_sub,
             last_render_generation: 0,
             _task: task,
         }
@@ -7301,6 +7342,8 @@ struct MonitorView {
     focus_handle: FocusHandle,
     last_bounds: Option<WindowGeometry>,
     range_open: bool,
+    window_active: bool,
+    _activation_sub: Subscription,
     last_render_generation: u64,
     _task: Task<()>,
 }
@@ -7358,7 +7401,7 @@ impl MonitorView {
                         this.last_render_generation = generation;
                         dirty = true;
                     }
-                    if dirty {
+                    if dirty && this.window_active {
                         cx.notify();
                     }
                 })
@@ -7370,6 +7413,15 @@ impl MonitorView {
         });
         let mut charts = ChartState::new(settings.statistics_range);
         charts.hidden = settings.hidden_series.clone();
+        let active = window.is_window_active();
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                cx.notify();
+            } else {
+                window.focus(&this.focus_handle, cx);
+            }
+        });
         // Deterministic view selection for visual verification runs.
         let (section_view, active_section) = match std::env::var("UNINFORMER_STATS_VIEW").ok().as_deref() {
             Some("summary") => (false, String::new()),
@@ -7412,6 +7464,8 @@ impl MonitorView {
             focus_handle,
             last_bounds: None,
             range_open: false,
+            window_active: active,
+            _activation_sub: activation_sub,
             last_render_generation: 0,
             _task: task,
         }
