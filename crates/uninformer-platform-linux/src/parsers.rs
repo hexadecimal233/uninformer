@@ -356,6 +356,11 @@ pub fn parse_elf(data: &[u8]) -> Option<ElfInfo> {
     })
 }
 
+/// A PID is the same process only when its start-time tick matches.
+pub fn same_process(expected_start: u64, current_start: u64) -> bool {
+    expected_start != 0 && expected_start == current_start
+}
+
 pub fn machine_label(machine: u16) -> &'static str {
     match machine {
         3 => "i386",
@@ -527,6 +532,16 @@ mod tests {
         assert_eq!(parsed.threads, 7);
         assert_eq!(parsed.starttime, 987654);
         assert_eq!(parsed.rss_pages, 1234);
+    }
+
+    #[test]
+    fn detects_pid_reuse_from_starttime() {
+        let first = parse_stat(&fixture("stat.txt")).expect("stat");
+        let reused = fixture("stat.txt").replace("987654", "987999");
+        let second = parse_stat(&reused).expect("stat");
+        assert!(same_process(first.starttime, second.starttime) == false);
+        assert!(same_process(first.starttime, first.starttime));
+        assert_eq!(first.pid, second.pid);
     }
 
     #[test]
