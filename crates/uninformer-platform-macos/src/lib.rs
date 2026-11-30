@@ -616,6 +616,13 @@ unsafe extern "C" {
     ) -> i32;
     fn proc_pidpath(pid: i32, buffer: *mut libc::c_void, buffersize: u32) -> i32;
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut libc::c_void) -> i32;
+    fn proc_pidfdinfo(
+        pid: i32,
+        fd: i32,
+        flavor: i32,
+        buffer: *mut libc::c_void,
+        buffersize: i32,
+    ) -> i32;
     fn task_for_pid(target_tport: u32, pid: i32, t: *mut u32) -> i32;
 }
 
@@ -2089,6 +2096,21 @@ fn proc_bsd(pid: i32) -> Option<ProcBsdInfo> {
     (result == size).then_some(bsd)
 }
 
+fn proc_fd_typed<T: Default + Copy>(pid: i32, fd: i32, flavor: i32) -> Option<T> {
+    let mut value = T::default();
+    let size = std::mem::size_of::<T>() as i32;
+    let result = unsafe {
+        proc_pidfdinfo(
+            pid,
+            fd,
+            flavor,
+            &mut value as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    (result == size).then_some(value)
+}
+
 fn proc_typed<T: Default + Copy>(pid: i32, flavor: i32, arg: u64) -> Option<T> {
     let mut value = T::default();
     let size = std::mem::size_of::<T>() as i32;
@@ -2459,7 +2481,7 @@ fn socket_flows(pid: i32, name: &str) -> Vec<NetworkFlow> {
         if fd.proc_fdtype != PROC_FDTYPE_SOCKET {
             continue;
         }
-        let Some(info) = proc_typed::<SocketFdInfo>(pid, PROC_PIDFDSOCKETINFO, fd.proc_fd as u64)
+        let Some(info) = proc_fd_typed::<SocketFdInfo>(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO)
         else {
             flows.push(NetworkFlow {
                 pid: pid as u32,

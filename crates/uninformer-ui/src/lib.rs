@@ -1310,6 +1310,7 @@ impl Shell {
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_hover();
                         this.run_open = true;
                         cx.notify();
                     })),
@@ -1321,6 +1322,7 @@ impl Shell {
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_hover();
                         this.view_menu_open = !this.view_menu_open;
                         cx.notify();
                     })),
@@ -1345,6 +1347,7 @@ impl Shell {
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_hover();
                         this.columns_open = true;
                         this.view_menu_open = false;
                         cx.notify();
@@ -1357,6 +1360,7 @@ impl Shell {
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_hover();
                         this.settings_open = true;
                         this.settings_tab = 0;
                         cx.notify();
@@ -1369,6 +1373,7 @@ impl Shell {
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_hover();
                         this.rules_open = !this.rules_open;
                         cx.notify();
                     })),
@@ -1420,6 +1425,7 @@ impl Shell {
                     })
                     .when(!active, |this| this.text_color(cx.theme().colors.muted_foreground))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_hover();
                         this.page = index;
                         this.sort_column = page.default_sort;
                         this.sort_desc = true;
@@ -1541,6 +1547,7 @@ impl Shell {
                     .into_any_element()
             } else {
                 let rows_for_render = rows.clone();
+                let use_column_ids = page.id == "processes";
                 uniform_list(
                     ElementId::Name(format!("main-rows-{}-{}", page.id, id).into()),
                     count,
@@ -1548,7 +1555,7 @@ impl Shell {
                         range
                             .map(|index| {
                                 let row = rows_for_render[index].clone();
-                                this.render_ui_row(row, &columns, cx)
+                                this.render_ui_row(row, &columns, use_column_ids, cx)
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -1603,6 +1610,7 @@ impl Shell {
         &mut self,
         row: UiRow,
         columns: &[ColumnSpec],
+        use_column_ids: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().colors;
@@ -1650,8 +1658,13 @@ impl Shell {
                 this.active = Some(target_context.id.clone());
                 cx.notify();
             }));
-        for column in columns.iter() {
-            let Some(cell) = column_index(column.id).and_then(|index| row.cells.get(index)) else {
+        for (index, column) in columns.iter().enumerate() {
+            let cell = if use_column_ids {
+                column_index(column.id).and_then(|index| row.cells.get(index))
+            } else {
+                row.cells.get(index)
+            };
+            let Some(cell) = cell else {
                 continue;
             };
             element = element.child(self.render_ui_cell(
@@ -1836,6 +1849,7 @@ impl Shell {
             self.active = Some(id.clone());
         }
         self.context = None;
+        self.hover_tip = None;
         if double {
             if let Some(key) = target.process {
                 self.open_details(key, cx);
@@ -1896,6 +1910,7 @@ impl Shell {
                 }
             }
             "escape" => {
+                self.clear_hover();
                 self.context = None;
                 self.rules_open = false;
                 self.settings_open = false;
@@ -4136,6 +4151,10 @@ impl Shell {
             .into_any_element()
     }
 
+    fn clear_hover(&mut self) {
+        self.hover_tip = None;
+    }
+
     fn toggle_tree_mode(&mut self, cx: &mut Context<Self>) {
         self.tree_mode = !self.tree_mode;
         self.process.set_tree_mode(self.tree_mode);
@@ -5576,6 +5595,13 @@ impl ChartState {
         Self {
             range,
             ..Self::default()
+        }
+    }
+
+    fn forget_all_hover(&mut self) {
+        for hover in self.hover.values_mut() {
+            hover.relative = None;
+            hover.index = None;
         }
     }
 
