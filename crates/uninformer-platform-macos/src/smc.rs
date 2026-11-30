@@ -396,6 +396,19 @@ mod tests {
     }
 
     #[test]
+    fn decodes_captured_power_bytes_as_little_endian_floats() {
+        // Captured from AppleSMCKeysEndpoint on Mac17,5 (macOS 27.3).
+        let pstr = [0xbf, 0xe4, 0x39, 0x41];
+        let pdtr = [0xa5, 0x1b, 0x27, 0x41];
+        let ppbr = [0xd4, 0xa4, 0x09, 0x3d];
+        assert!((decode_number("flt ", &pstr).unwrap() - 11.618_346).abs() < 1e-5);
+        assert!((decode_number("flt ", &pdtr).unwrap() - 10.444_249).abs() < 1e-5);
+        assert!((decode_number("flt ", &ppbr).unwrap() - 0.033_604_46).abs() < 1e-8);
+        // A big-endian read of PDTR would be ~1.4e-14, not a wattage.
+        assert!(decode_number("flt ", &pdtr).unwrap() > 0.001);
+    }
+
+    #[test]
     fn fan_descriptor_is_not_a_number() {
         let bytes = [b'F', b'a', b'n', b'0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(decode_number("{fds", &bytes).is_err());

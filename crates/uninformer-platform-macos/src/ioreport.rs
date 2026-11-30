@@ -134,13 +134,29 @@ pub struct IoReportSampler {
 
 impl IoReportSampler {
     pub fn new() -> Self {
-        Self {
+        let mut sampler = Self {
             energy: Group::new("Energy Model"),
             cpu: Group::new("CPU Stats"),
             gpu: Group::new("GPU Stats"),
             last_at: None,
             initialized: false,
+        };
+        sampler.prime();
+        sampler
+    }
+
+    /// Capture the baseline immediately so the first real sample has a delta.
+    fn prime(&mut self) {
+        if let Some(group) = self.energy.as_mut() {
+            let _ = group.next();
         }
+        if let Some(group) = self.cpu.as_mut() {
+            let _ = group.next();
+        }
+        if let Some(group) = self.gpu.as_mut() {
+            let _ = group.next();
+        }
+        self.last_at = Some(std::time::Instant::now());
     }
 
     pub fn available(&self) -> bool {

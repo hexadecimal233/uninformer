@@ -4199,7 +4199,13 @@ impl MacSensorSource {
             Self::record(&mut self.extrema, sensors, format!("SMC temperature {key}"), Some(key), "temperature", FieldState::Value(value), "°C", "AppleSMC", now);
         }
         for (key, value) in power_fixed {
-            Self::record(&mut self.extrema, sensors, format!("SMC power {key}"), Some(key), "power", FieldState::Value(value), "W", "AppleSMC", now);
+            let label = match key.as_str() {
+                "PSTR" => "System power (PSTR)".to_string(),
+                "PDTR" => "DC input power (PDTR)".to_string(),
+                "PPBR" => "Battery power (PPBR)".to_string(),
+                _ => format!("SMC power ({key})"),
+            };
+            Self::record(&mut self.extrema, sensors, label, Some(key), "power", FieldState::Value(value), "W", "AppleSMC", now);
         }
         for (key, value) in power_candidates {
             let suffix = &key[1..];
@@ -4928,6 +4934,46 @@ mod live_monitoring_tests {
             slowest_system < std::time::Duration::from_millis(500),
             "system sampler blocked for {slowest_system:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires live AppleSMC/IOReport power keys"]
+    fn live_power_keys_decode_from_raw_bytes_and_gpu_energy_is_exposed() {
+        for key in ["PSTR", "PDTR", "PPBR"] {
+            let reading = smc::SharedSmc::read(key, std::time::Duration::from_millis(500))
+                .expect("power key");
+            assert_eq!(reading.meta.data_type, "flt ");
+            assert_eq!(reading.meta.data_size, 4);
+            assert_eq!(reading.bytes.len(), 4);
+            let expected = f32::from_le_bytes([
+                reading.bytes[0],
+                reading.bytes[1],
+                reading.bytes[2],
+                reading.bytes[3],
+            ]) as f64;
+            let decoded = reading.number().expect("decode");
+            assert!((decoded - expected).abs() < 1e-9);
+            assert!((0.0..=100.0).contains(&decoded), "{key} = {decoded}");
+        }
+        let mut sensor = MacSensorSource::new();
+        let _ = sensor.sample();
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let snapshot = sensor.sample();
+        let labels = ["System power (PSTR)", "DC input power (PDTR)", "Battery power (PPBR)"];
+        for label in labels {
+            let row = snapshot
+                .sensors
+                .iter()
+                .find(|sensor| sensor.name == label)
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(row.value.value().is_some(), "{label} is unavailable");
+        }
+        let gpu = snapshot
+            .sensors
+            .iter()
+            .find(|sensor| sensor.key.as_deref() == Some("GPU Energy"))
+            .expect("GPU Energy row");
+        assert!(gpu.value.value().is_some_and(|watts| *watts >= 0.0));
     }
 
     #[test]
