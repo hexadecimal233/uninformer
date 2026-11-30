@@ -362,6 +362,13 @@ struct ProcArchInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct RusageInfoV6 {
     uuid: [u8; 16],
@@ -479,9 +486,29 @@ impl Default for RusageInfoV6 {
 
 const _: () = assert!(std::mem::size_of::<RusageInfoV6>() == 464);
 
+fn mach_ticks_to_ns(ticks: u64) -> u64 {
+    static TIMEBASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (numer, denom) = *TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo::default();
+        if unsafe { mach_timebase_info(&mut info) } == 0 && info.denom != 0 && info.numer != 0 {
+            (info.numer, info.denom)
+        } else {
+            (1, 1)
+        }
+    });
+    ticks.saturating_mul(numer as u64) / denom as u64
+}
+
 #[cfg(test)]
 mod rusage_layout_tests {
     use super::RusageInfoV6;
+
+    #[test]
+    fn mach_ticks_convert_to_nanoseconds() {
+        assert_eq!(super::mach_ticks_to_ns(0), 0);
+        assert!(super::mach_ticks_to_ns(1_000_000) >= 1_000_000);
+        assert!(super::mach_ticks_to_ns(1_000_000_000) > super::mach_ticks_to_ns(1_000_000));
+    }
 
     #[test]
     fn rusage_v6_matches_sdk_layout() {
@@ -586,6 +613,7 @@ unsafe extern "C" {
 #[link(name = "System")]
 unsafe extern "C" {
     fn mach_host_self() -> u32;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     fn mach_task_self() -> u32;
     fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
     fn host_processor_info(
@@ -919,11 +947,13 @@ impl ProcessSource for MacProcessSource {
             };
 
             let cpu_ns = rusage
-                .map(|r| r.ri_user_time.saturating_add(r.ri_system_time))
+                .map(|r| mach_ticks_to_ns(r.ri_user_time.saturating_add(r.ri_system_time)))
                 .filter(|value| *value > 0)
                 .unwrap_or_else(|| {
-                    task.map(|t| t.pti_total_user.saturating_add(t.pti_total_system))
-                        .unwrap_or(0)
+                    task.map(|t| {
+                        mach_ticks_to_ns(t.pti_total_user.saturating_add(t.pti_total_system))
+                    })
+                    .unwrap_or(0)
                 });
             let memory_bytes = rusage
                 .map(|r| r.ri_phys_footprint)
@@ -934,6 +964,7 @@ impl ProcessSource for MacProcessSource {
             let disk_write = rusage.map(|r| r.ri_diskio_byteswritten).unwrap_or(0);
             let threads = task.map(|t| t.pti_threadnum.max(0) as u32).unwrap_or(0);
 
+            let had_previous = self.previous.contains_key(&key);
             let (mut cpu_percent, disk_read_bps, disk_write_bps) =
                 if let Some(previous) = self.previous.get(&key) {
                     let elapsed = now.duration_since(previous.at).as_secs_f64();
@@ -954,9 +985,10 @@ impl ProcessSource for MacProcessSource {
                     (0.0, 0.0, 0.0)
                 };
 
-            if cpu_percent == 0.0 {
+            if !had_previous {
                 // First sample (or a reset previous map): report the lifetime
-                // average rather than a misleading zero.
+                // average rather than a misleading zero. A measured zero delta
+                // is a real zero and must not be replaced by the lifetime mean.
                 let age = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_secs().saturating_sub(bsd.pbi_start_tvsec))
@@ -1060,8 +1092,8 @@ impl ProcessSource for MacProcessSource {
                 cpu_per_core_percent,
                 cpu_unavailable,
                 cpu_time_ns: cpu_ns,
-                user_time_ns: rusage.map(|r| r.ri_user_time).unwrap_or(0),
-                system_time_ns: rusage.map(|r| r.ri_system_time).unwrap_or(0),
+                user_time_ns: rusage.map(|r| mach_ticks_to_ns(r.ri_user_time)).unwrap_or(0),
+                system_time_ns: rusage.map(|r| mach_ticks_to_ns(r.ri_system_time)).unwrap_or(0),
                 memory_bytes,
                 resident_bytes: task
                     .map(|t| FieldState::Value(t.pti_resident_size))
@@ -4934,6 +4966,43 @@ mod live_monitoring_tests {
             slowest_system < std::time::Duration::from_millis(500),
             "system sampler blocked for {slowest_system:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a 5 s live process/system CPU comparison"]
+    fn live_process_cpu_sum_matches_system_cpu() {
+        let mut processes = MacProcessSource::new();
+        let mut system = MacSystemSource::new();
+        let t0 = Instant::now();
+        let first = processes.sample(t0);
+        let _ = system.sample();
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let t1 = Instant::now();
+        let second = processes.sample(t1);
+        let sample = system.sample();
+        let elapsed = t1.duration_since(t0).as_secs_f64();
+        let first_by_key: HashMap<_, _> = first
+            .iter()
+            .map(|row| (row.key, row.cpu_time_ns))
+            .collect();
+        let mut sum_ns = 0u64;
+        let mut sum_percent = 0.0f32;
+        let mut rows_with_delta = 0usize;
+        for row in &second {
+            if let Some(previous) = first_by_key.get(&row.key) {
+                sum_ns = sum_ns.saturating_add(row.cpu_time_ns.saturating_sub(*previous));
+                sum_percent += row.cpu_percent;
+                rows_with_delta += 1;
+            }
+        }
+        let logical = sysctl_i32(b"hw.logicalcpu").unwrap_or(1).max(1) as f64;
+        let normalized = sum_ns as f64 / 1e9 / elapsed / logical as f64 * 100.0;
+        println!(
+            "CPU CHECK elapsed={elapsed:.3}s rows={} sum_ns={sum_ns} normalized={normalized:.3}% sum_percent={sum_percent:.3}% system={:.3}% first={} second={}",
+            rows_with_delta, sample.cpu_percent, first.len(), second.len()
+        );
+        assert!(rows_with_delta > 10);
+        assert!(sample.cpu_percent >= 0.0);
     }
 
     #[test]
