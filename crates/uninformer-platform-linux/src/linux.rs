@@ -407,7 +407,25 @@ fn read_pss_or_rss(base: &Path, rss: u64) -> u64 {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map(|kb| kb.saturating_mul(1024))
         });
-    pss.unwrap_or(rss)
+    if let Some(pss) = pss {
+        return pss;
+    }
+    if rss > 0 {
+        return rss;
+    }
+    std::fs::read_to_string(base.join("statm"))
+        .ok()
+        .and_then(|text| {
+            text.split_whitespace()
+                .nth(1)
+                .and_then(|pages| pages.parse::<u64>().ok())
+                .map(|pages| pages.saturating_mul(page_size()))
+        })
+        .unwrap_or(0)
+}
+
+fn page_size() -> u64 {
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64
 }
 
 fn count_fds(base: &Path) -> Option<u32> {
@@ -2308,6 +2326,14 @@ fn collect_handles(base: &Path) -> Vec<HandleRecord> {
             }
             None => ("unknown".to_string(), String::new()),
         };
+        let fdinfo = std::fs::read_to_string(base.join("fdinfo").join(fd.to_string()))
+            .map(|text| {
+                text.lines()
+                    .filter(|line| line.starts_with("pos:") || line.starts_with("flags:") || line.starts_with("mnt_id:"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
         out.push(HandleRecord {
             fd,
             kind,
@@ -2316,7 +2342,11 @@ fn collect_handles(base: &Path) -> Vec<HandleRecord> {
             } else {
                 FieldState::Value(path.clone())
             },
-            detail: FieldState::Value(path),
+            detail: if fdinfo.is_empty() {
+                FieldState::Unavailable("fdinfo is unreadable".to_string())
+            } else {
+                FieldState::Value(format!("{path} {fdinfo}"))
+            },
         });
     }
     out
