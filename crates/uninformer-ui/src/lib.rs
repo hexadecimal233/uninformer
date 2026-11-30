@@ -6160,6 +6160,16 @@ fn field_or_reason<T: ToString>(value: &FieldState<T>) -> String {
     }
 }
 
+fn ellipsize(text: &str, max: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let short: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        (format!("{short}…"), true)
+    } else {
+        (short, false)
+    }
+}
+
 fn module_subtitle(item: &StatsItem) -> String {
     let (value, _) = module_value(item);
     match module_kind(&item.id) {
@@ -6785,6 +6795,87 @@ impl MonitorView {
             .min_h(px(0.0))
             .overflow_y_scroll();
         for item in items {
+            if item.series.is_empty() {
+                let item_id = item.id.clone();
+                let kind = module_kind(&item.id);
+                let color = module_color(kind);
+                let (value, _) = module_value(item);
+                let mut facts = div().flex().flex_row().gap_4().flex_1().min_w(px(0.0)).overflow_hidden();
+                for (label, detail) in item.details.iter().take(4) {
+                    let text = detail.split('\u{1}').next().unwrap_or(detail);
+                    facts = facts.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(ellipsize(label, 20).0),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.foreground)
+                                    .child(ellipsize(text, 26).0),
+                            ),
+                    );
+                }
+                content = content.child(
+                    div()
+                        .id(ElementId::Name(format!("summary-{}", item.id).into()))
+                        .h(px(row_height))
+                        .min_h(px(row_height))
+                        .max_h(px(row_height))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded(px(7.0))
+                                .bg(color.opacity(0.18))
+                                .border_1()
+                                .border_color(color.opacity(0.6))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(module_icon(kind)).size(px(17.0)).text_color(color)),
+                        )
+                        .child(
+                            div()
+                                .w(px(160.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(ellipsize(&value, 22).0),
+                                ),
+                        )
+                        .child(facts)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.enter_section(item_id.clone(), cx);
+                        })),
+                );
+                continue;
+            }
             let chart = if item.series.is_empty() {
                 let mut tile = div()
                     .flex_1()
@@ -6806,7 +6897,7 @@ impl MonitorView {
                                 div()
                                     .w(px(130.0))
                                     .text_color(theme.muted_foreground)
-                                    .child(label.clone()),
+                                    .child(ellipsize(label, 22).0),
                             )
                             .child(div().flex_1().child(text.to_string())),
                     );
@@ -7082,7 +7173,7 @@ impl MonitorView {
         } else if active.series.is_empty() {
             div().into_any_element()
         } else {
-            chart_element(
+            chart_element_sized(
                 self,
                 cx,
                 &active.id,
@@ -7091,6 +7182,9 @@ impl MonitorView {
                 active.percent,
                 active.suffix,
                 active.stacked,
+                280.0,
+                true,
+                true,
             )
         };
         let entries: Vec<(String, String)> = active.details.clone();
@@ -7126,26 +7220,28 @@ impl MonitorView {
                                 .text_size(px(10.0))
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
-                                .child(label.clone()),
+                                .child(ellipsize(label, 22).0),
                         )
                         .child({
                             let (text, tip) = match value.split_once('\u{1}') {
                                 Some((text, tip)) => (text.to_string(), Some(tip.to_string())),
                                 None => (value.clone(), None),
                             };
+                            let (shown, truncated) = ellipsize(&text, 26);
+                            let full = tip.unwrap_or_else(|| value.clone());
                             let cell = div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_size(px(ui_font_size()))
-                                .child(text);
-                            match tip {
-                                Some(tip) => cell
-                                    .id(ElementId::Name(format!("detail-tip-{}", label).into()))
-                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                    .into_any_element(),
-                                None => cell.into_any_element(),
+                                .child(shown);
+                            if truncated || full.contains('\u{1}') {
+                                cell.id(ElementId::Name(format!("detail-tip-{}", label).into()))
+                                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                                    .into_any_element()
+                            } else {
+                                cell.into_any_element()
                             }
                         }),
                 );
@@ -7739,6 +7835,30 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             }
         }
     }
+    if thermal_series.is_empty() {
+        let max_len = history
+            .sensors
+            .values()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        if max_len >= 2 {
+            let mut combined = Vec::with_capacity(max_len);
+            for index in 0..max_len {
+                let value = history
+                    .sensors
+                    .values()
+                    .filter_map(|values| values.get(index).copied())
+                    .fold(f32::NEG_INFINITY, f32::max);
+                combined.push(if value.is_finite() { value } else { 0.0 });
+            }
+            thermal_series.push(ChartSeries {
+                name: "Max temperature".into(),
+                values: slice_last(&combined, range),
+                color: palette.io_write,
+            });
+        }
+    }
     let mut thermal_details = Vec::new();
     for sensor in sensors.sensors.iter().filter(|sensor| {
         sensor.unit.contains('C') || sensor.unit.contains('°') || sensor.category == "power"
@@ -7869,6 +7989,117 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         },
         unavailable: None,
     });
+    items.retain(|item| item.id != "disk" && item.id != "network");
+    let disks = view.stores.disks.load_full();
+    let physical: Vec<&uninformer_model::DiskRecord> = disks
+        .disks
+        .iter()
+        .filter(|disk| disk.mount.reason() == Some("Physical disk (not a mount)"))
+        .collect();
+    let mounts: Vec<&uninformer_model::DiskRecord> = disks
+        .disks
+        .iter()
+        .filter(|disk| disk.mount.reason() != Some("Physical disk (not a mount)"))
+        .collect();
+    for (index, disk) in physical.iter().enumerate() {
+        let history_pair = view.disk_history.get(&disk.device).cloned().unwrap_or_default();
+        let read: Vec<f32> = history_pair.iter().map(|(read, _)| *read).collect();
+        let write: Vec<f32> = history_pair.iter().map(|(_, write)| *write).collect();
+        let series = if read.len() >= 2 {
+            vec![
+                ChartSeries { name: "Read".into(), values: slice_last(&read, range), color: palette.io_read },
+                ChartSeries { name: "Write".into(), values: slice_last(&write, range), color: palette.io_write },
+            ]
+        } else {
+            Vec::new()
+        };
+        let model = field_or_reason(&disk.model);
+        let mut details = vec![
+            ("Device".into(), disk.device.clone()),
+            ("Model".into(), model.clone()),
+            ("Media".into(), field_or_reason(&disk.media)),
+            ("Interconnect".into(), field_or_reason(&disk.interconnect)),
+            ("Size".into(), format_byte_field(&disk.total_bytes)),
+            ("Read now".into(), format_rate_field(&disk.read_bps)),
+            ("Write now".into(), format_rate_field(&disk.write_bps)),
+            ("SMART".into(), field_or_reason(&disk.smart)),
+        ];
+        let disk_name = disk.device.trim_start_matches("disk").to_string();
+        for mount in mounts.iter().filter(|mount| {
+            mount
+                .device
+                .rsplit('/')
+                .next()
+                .map(|bsd| bsd == disk_name || bsd.starts_with(&format!("disk{disk_name}s")))
+                .unwrap_or(false)
+        }) {
+            details.push((
+                format!("Volume {}", field_or_reason(&mount.mount)),
+                format!(
+                    "{} of {} used",
+                    format_byte_field(&mount.used_bytes),
+                    format_byte_field(&mount.total_bytes)
+                ),
+            ));
+        }
+        items.push(StatsItem {
+            id: format!("disk:{}", disk.device),
+            title: format!("Disk {index}"),
+            subtitle: format_byte_field(&disk.total_bytes),
+            series,
+            percent: false,
+            suffix: " B/s",
+            stacked: true,
+            details,
+            unavailable: None,
+        });
+    }
+    let network = view.stores.network.load_full();
+    for interface in network.interfaces.iter().filter(|interface| !interface.loopback) {
+        let history_pair = view.network_history.get(&interface.name).cloned().unwrap_or_default();
+        let rx: Vec<f32> = history_pair.iter().map(|(rx, _)| *rx).collect();
+        let tx: Vec<f32> = history_pair.iter().map(|(_, tx)| *tx).collect();
+        let series = if rx.len() >= 2 {
+            vec![
+                ChartSeries { name: "Receive".into(), values: slice_last(&rx, range), color: palette.net_rx },
+                ChartSeries { name: "Send".into(), values: slice_last(&tx, range), color: palette.net_tx },
+            ]
+        } else {
+            Vec::new()
+        };
+        items.push(StatsItem {
+            id: format!("net:{}", interface.name),
+            title: if interface.kind.is_empty() {
+                interface.name.clone()
+            } else {
+                interface.kind.clone()
+            },
+            subtitle: interface.name.clone(),
+            series,
+            percent: false,
+            suffix: " B/s",
+            stacked: true,
+            details: vec![
+                ("Interface".into(), interface.name.clone()),
+                ("Kind".into(), interface.kind.clone()),
+                ("State".into(), if interface.up { "Up".into() } else { "Down".into() }),
+                ("Addresses".into(), interface.addresses.join(", ")),
+                ("MAC".into(), field_or_reason(&interface.mac)),
+                ("MTU".into(), interface.mtu.to_string()),
+                ("Link speed".into(), interface.link_speed_mbps.map(|speed| format!("{speed} Mbps")).unwrap_or_else(|| "Unavailable".into())),
+                ("Media".into(), field_or_reason(&interface.media)),
+                ("Receive now".into(), format_rate(interface.rx_bps)),
+                ("Send now".into(), format_rate(interface.tx_bps)),
+                ("Received".into(), format_bytes(interface.rx_bytes)),
+                ("Sent".into(), format_bytes(interface.tx_bytes)),
+                ("RX errors".into(), interface.rx_errors.to_string()),
+                ("TX errors".into(), interface.tx_errors.to_string()),
+                ("Drops".into(), interface.drops.to_string()),
+                ("Collisions".into(), interface.collisions.to_string()),
+            ],
+            unavailable: None,
+        });
+    }
     items
 }
 
