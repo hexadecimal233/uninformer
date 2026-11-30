@@ -5149,6 +5149,10 @@ fn module_kind(id: &str) -> ModuleKind {
     }
 }
 
+fn icon_name_for_npu() -> IconName {
+    IconName::BrainCircuit
+}
+
 fn module_icon(kind: ModuleKind) -> IconName {
     match kind {
         ModuleKind::Cpu => IconName::Cpu,
@@ -5341,7 +5345,7 @@ fn chart_element_sized<T: ChartHost + 'static>(
         .flat_map(|(_, series)| series.values.iter().copied())
         .fold(0.0f32, f32::max);
     let floor = if id.contains("power") {
-        5.0
+        20.0
     } else if suffix.contains("B/s") {
         1_048_576.0
     } else {
@@ -5462,12 +5466,19 @@ fn chart_element_sized<T: ChartHost + 'static>(
                         path,
                         linear_gradient(
                             0.0,
-                            linear_color_stop(series.color.opacity(0.30), 0.0),
+                            linear_color_stop(
+                                if percent {
+                                    series.color.opacity(0.30)
+                                } else {
+                                    series.color.opacity(0.10)
+                                },
+                                0.0,
+                            ),
                             linear_color_stop(
                                 if percent {
                                     series.color
                                 } else {
-                                    series.color.opacity(0.78)
+                                    series.color.opacity(0.28)
                                 },
                                 1.0,
                             ),
@@ -7267,8 +7278,8 @@ impl MonitorView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .flex_1()
-                        .min_h(px(20.0))
+                        .h(px(22.0))
+                        .min_h(px(22.0))
                         .border_b_1()
                         .border_color(theme.border)
                         .child(
@@ -7461,6 +7472,144 @@ impl MonitorView {
                     .gap_2()
                     .child(header)
                     .child(chart)
+                    .when(active.id.starts_with("npu"), |this| {
+                        let npus = self.stores.npus.load_full();
+                        let device = npus.devices.first();
+                        let color = module_color(ModuleKind::Npu);
+                        let mut card = div()
+                            .flex_shrink_0()
+                            .mx_2()
+                            .mb_2()
+                            .p_3()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(color.opacity(0.5))
+                            .bg(color.opacity(0.08))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_4();
+                        card = card.child(
+                            div()
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded(px(9.0))
+                                .bg(color.opacity(0.2))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(icon_name_for_npu()).size(px(24.0)).text_color(color)),
+                        );
+                        if let Some(device) = device {
+                            card = card
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(device.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "{} cores  {}  {}",
+                                                    device.cores.unwrap_or(0),
+                                                    device.arch.clone().unwrap_or_else(|| "architecture unknown".into()),
+                                                    device.version.value().cloned().unwrap_or_else(|| "version unavailable".into())
+                                                )),
+                                        ),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child("Driver"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .child(device.driver.value().cloned().unwrap_or_else(|| "Unavailable".into())),
+                                        ),
+                                );
+                        }
+                        this.child(card)
+                    })
+                    .when(active.id.starts_with("npu"), |this| {
+                        let npus = self.stores.npus.load_full();
+                        let color = module_color(ModuleKind::Npu);
+                        let mut panel = div()
+                            .flex_shrink_0()
+                            .mx_2()
+                            .mb_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col();
+                        panel = panel.child(
+                            div()
+                                .h(px(28.0))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child("SOURCE STATUS"),
+                        );
+                        for source in &npus.sources {
+                            let state = source.state.label();
+                            panel = panel.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .h(px(28.0))
+                                    .px_3()
+                                    .gap_3()
+                                    .border_b_1()
+                                    .border_color(theme.border.opacity(0.5))
+                                    .child(
+                                        div()
+                                            .w(px(180.0))
+                                            .text_size(px(11.0))
+                                            .child(source.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(72.0))
+                                            .text_size(px(11.0))
+                                            .text_color(if source.state == SourceState::Available {
+                                                color
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(state),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(source.detail.clone()),
+                                    ),
+                            );
+                        }
+                        this.child(panel)
+                    })
                     .when(cpu_section && !one_graph, |this| {
                         this.child(per_core_strip(
                             &self.stores.system.load_full().sample,
