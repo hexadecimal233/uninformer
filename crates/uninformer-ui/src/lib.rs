@@ -336,6 +336,9 @@ struct UiSettings {
     statistics_rail_width: f32,
     one_graph_per_cpu: bool,
     start_page: usize,
+    refresh_ms: u64,
+    history_samples: u64,
+    decimal_units: bool,
     peek_visible: bool,
     peek_height: f32,
     details_summary_height: f32,
@@ -366,6 +369,9 @@ impl Default for UiSettings {
             statistics_rail_width: 132.0,
             one_graph_per_cpu: false,
             start_page: 0,
+            refresh_ms: 1000,
+            history_samples: 3600,
+            decimal_units: false,
             peek_visible: false,
             peek_height: 190.0,
             details_summary_height: 132.0,
@@ -537,6 +543,9 @@ fn load_settings() -> UiSettings {
             }
             "one_graph_per_cpu" => settings.one_graph_per_cpu = value.trim() == "true",
             "start_page" => settings.start_page = value.trim().parse().unwrap_or(0).min(2),
+            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(1000).clamp(250, 60_000),
+            "history_samples" => settings.history_samples = value.trim().parse().unwrap_or(3600).clamp(60, 86_400),
+            "decimal_units" => settings.decimal_units = value.trim() == "true",
             "statistics_rail_width" => {
                 settings.statistics_rail_width = value
                     .trim()
@@ -618,6 +627,12 @@ fn save_settings(settings: &UiSettings) {
         if settings.one_graph_per_cpu { "true" } else { "false" }
     ));
     contents.push_str(&format!("start_page={}\n", settings.start_page));
+    contents.push_str(&format!("refresh_ms={}\n", settings.refresh_ms));
+    contents.push_str(&format!("history_samples={}\n", settings.history_samples));
+    contents.push_str(&format!(
+        "decimal_units={}\n",
+        if settings.decimal_units { "true" } else { "false" }
+    ));
     contents.push_str(&format!(
         "peek_visible={}\n",
         if settings.peek_visible { "true" } else { "false" }
@@ -748,8 +763,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let process_table = stores.processes.load_full();
         let initial_settings = load_settings();
+        uninformer_sampler::set_interval_ms(initial_settings.refresh_ms);
+        uninformer_sampler::set_history_capacity(initial_settings.history_samples);
+        uninformer_model::set_decimal_units(initial_settings.decimal_units);
+        let process_table = stores.processes.load_full();
         let mut process = ProcessTableDelegate::new((*process_table).clone(), stores.caps.load_full());
         process.set_tree_mode(initial_settings.tree_mode);
         process.restore_sort(
@@ -1317,8 +1335,18 @@ impl Shell {
         } else {
             0.0
         };
+        let process_cpu_sum: f32 = table.rows.iter().map(|row| row.cpu_percent).sum();
         let items = [
             format!("CPU {:.1}%", sample.cpu_percent),
+            format!(
+                "Σ proc CPU {:.1}%{}",
+                process_cpu_sum,
+                if process_cpu_sum + 5.0 < sample.cpu_percent {
+                    " (rest inaccessible/system)"
+                } else {
+                    ""
+                }
+            ),
             format!("Memory {:.1}%", mem_percent),
             format!("{} processes", table.process_count()),
             format!("{} threads", table.thread_count()),
@@ -1330,9 +1358,8 @@ impl Shell {
             .flex()
             .flex_row()
             .items_center()
-            .gap_4()
+            .gap_2()
             .flex_1()
-            .overflow_hidden()
             .children(items.into_iter().map(|item| div().flex_shrink_0().child(item)));
         let notice = self.notice.as_ref().map(|notice| {
             div()
@@ -1957,7 +1984,7 @@ const PROCESS_COLUMN_CATALOG: &[ColumnDef] = &[
     ColumnDef { id: "cmdline", label: "Command line", group: "Process", width: 320.0, right: false, default_visible: false },
     ColumnDef { id: "exe", label: "Executable", group: "Process", width: 300.0, right: false, default_visible: false },
     ColumnDef { id: "cwd", label: "Working directory", group: "Process", width: 260.0, right: false, default_visible: false },
-    ColumnDef { id: "bundle", label: "Bundle", group: "Process", width: 190.0, right: false, default_visible: false },
+    ColumnDef { id: "bundle", label: "Identifier / bundle", group: "Process", width: 210.0, right: false, default_visible: false },
     ColumnDef { id: "launchd", label: "launchd job", group: "Process", width: 190.0, right: false, default_visible: false },
     ColumnDef { id: "systemd", label: "systemd unit", group: "Process", width: 190.0, right: false, default_visible: false },
     ColumnDef { id: "arch", label: "Architecture", group: "Process", width: 82.0, right: false, default_visible: false },
@@ -2447,16 +2474,22 @@ fn signature_cell(record: &ProcessRecord) -> UiCell {
     match &record.signature {
         FieldState::Value(info) => {
             if info.signed {
-                let label = info
-                    .identifier
-                    .as_deref()
-                    .map(|identifier| identifier.chars().take(18).collect::<String>())
-                    .unwrap_or_else(|| "signed".to_string());
+                let tooltip = [
+                    info.identifier.clone(),
+                    info.team.clone().map(|team| format!("team {team}")),
+                    info.cdhash
+                        .clone()
+                        .map(|hash| format!("cdhash {}", hash.chars().take(16).collect::<String>())),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
                 UiCell {
-                    text: label,
-                    tone: Tone::Muted,
+                    text: "Signed".to_string(),
+                    tone: Tone::Success,
                     spark: None,
-                    tooltip: info.team.clone(),
+                    tooltip: (!tooltip.is_empty()).then_some(tooltip),
                 }
             } else {
                 UiCell::text("unsigned", Tone::Danger)
@@ -4258,15 +4291,66 @@ impl Shell {
                     );
                 }
                 content = content.child(pages);
+                content = content.child(section_label("Refresh interval", theme));
                 content = content.child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "Current: {} · tree={}",
-                            MAIN_PAGES[self.page].label,
-                            if self.tree_mode { "on" } else { "off" },
-                        )),
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .children([(500u64, "0.5 s"), (1000, "1 s"), (2000, "2 s"), (5000, "5 s")].into_iter().map(|(ms, label)| {
+                            Button::new(ElementId::Name(format!("settings-refresh-{ms}").into()))
+                                .label(label)
+                                .compact()
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    uninformer_sampler::set_interval_ms(ms);
+                                    update_ui_settings(|settings| settings.refresh_ms = ms);
+                                    cx.notify();
+                                }))
+                        })),
+                );
+                content = content.child(section_label("History length", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .children([(300u64, "300 samples"), (900, "900 samples"), (3600, "3600 samples")].into_iter().map(|(samples, label)| {
+                            Button::new(ElementId::Name(format!("settings-history-{samples}").into()))
+                                .label(label)
+                                .compact()
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    uninformer_sampler::set_history_capacity(samples);
+                                    update_ui_settings(|settings| settings.history_samples = samples);
+                                    cx.notify();
+                                }))
+                        })),
+                );
+                content = content.child(section_label("Byte units", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-units-binary")
+                                .label("Binary (1024)")
+                                .compact()
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    uninformer_model::set_decimal_units(false);
+                                    update_ui_settings(|settings| settings.decimal_units = false);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-units-decimal")
+                                .label("Decimal (1000)")
+                                .compact()
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    uninformer_model::set_decimal_units(true);
+                                    update_ui_settings(|settings| settings.decimal_units = true);
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
             1 => {
@@ -6522,25 +6606,14 @@ impl MonitorView {
                 .border_b_1()
                 .border_color(theme.border)
                 .when(selected, |this| {
-                    this.bg(theme.accent.opacity(0.42))
+                    this.bg(theme.foreground.opacity(0.16))
                         .border_1()
-                        .border_color(theme.accent)
+                        .border_color(theme.foreground.opacity(0.55))
                 })
                 .when(focused && !selected, |this| {
                     this.bg(theme.accent.opacity(0.12))
                         .border_1()
                         .border_color(theme.accent)
-                })
-                .when(selected, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(0.0))
-                            .bottom(px(0.0))
-                            .w(px(5.0))
-                            .bg(theme.accent),
-                    )
                 })
                 .child(div().w(px(48.0)).h_full().child(graph))
                 .child(
@@ -6559,7 +6632,7 @@ impl MonitorView {
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if selected { theme.accent } else { theme.foreground })
+                                .text_color(theme.foreground)
                                 .whitespace_nowrap()
                                 .child(short_rail_title(&item.title)),
                         )
@@ -6576,6 +6649,17 @@ impl MonitorView {
                                 .child(short_subtitle(item)),
                         ),
                 )
+                .when(selected, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(6.0))
+                            .bg(theme.foreground),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.focus_index = index;
                     this.enter_section(id.clone(), cx);
@@ -6813,9 +6897,14 @@ impl MonitorView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_size(px(10.0))
-                                                .text_color(theme.background)
-                                                .child(if one_graph { "✓" } else { "" }),
+                                                .child(if one_graph {
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(10.0))
+                                                        .text_color(theme.background)
+                                                        .into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                }),
                                         )
                                         .child("Show one graph per CPU")
                                         .on_click(cx.listener(|this, _, _, cx| {

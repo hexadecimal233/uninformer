@@ -680,12 +680,25 @@ impl QosClass {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+static DECIMAL_UNITS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_decimal_units(decimal: bool) {
+    DECIMAL_UNITS.store(decimal, AtomicOrdering::Relaxed);
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let base = if DECIMAL_UNITS.load(AtomicOrdering::Relaxed) {
+        1000.0
+    } else {
+        1024.0
+    };
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
+    while value >= base && unit + 1 < UNITS.len() {
+        value /= base;
         unit += 1;
     }
     if unit == 0 {

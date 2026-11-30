@@ -1,7 +1,7 @@
 //! Sampling runtime: one OS thread per data domain, immutable snapshots,
 //! ArcSwap publication, and a cheap tick notification channel.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,6 +13,21 @@ use uninformer_model::{
     ProcessKey, ProcessTable, SensorSnapshot, ServiceSnapshot, SystemSnapshot,
 };
 use uninformer_platform::Platform;
+
+static INTERVAL_MS: AtomicU64 = AtomicU64::new(1000);
+static HISTORY_CAPACITY: AtomicU64 = AtomicU64::new(3600);
+
+pub fn set_interval_ms(ms: u64) {
+    INTERVAL_MS.store(ms.clamp(250, 60_000), Ordering::Relaxed);
+}
+
+pub fn set_history_capacity(samples: u64) {
+    HISTORY_CAPACITY.store(samples.clamp(60, 86_400), Ordering::Relaxed);
+}
+
+fn interval() -> Duration {
+    Duration::from_millis(INTERVAL_MS.load(Ordering::Relaxed).clamp(250, 60_000))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Domain {
@@ -152,7 +167,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         generation,
                         at: Instant::now(),
                     });
-                    sleep_remaining(started, Duration::from_secs(1));
+                    sleep_remaining(started, interval());
                 }
             })
             .expect("spawn process sampler"),
@@ -214,7 +229,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         generation,
                         at: Instant::now(),
                     });
-                    sleep_remaining(started, Duration::from_secs(1));
+                    sleep_remaining(started, interval());
                 }
             })
             .expect("spawn system sampler"),
@@ -227,7 +242,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-network-sampler",
-            Duration::from_secs(1),
+            interval(),
             move || source.sample(),
             move |value| store_stores.network.store(Arc::new(value)),
             |value: &mut NetworkSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -272,7 +287,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-gpu-sampler",
-            Duration::from_secs(1),
+            interval(),
             move || source.sample(),
             move |value| store_stores.gpus.store(Arc::new(value)),
             |value: &mut GpuSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -376,7 +391,8 @@ fn spawn_snapshot_thread<T, Sample, Store, Bump>(
 
 fn push(series: &mut Vec<f32>, value: f32) {
     series.push(value);
-    if series.len() > 3600 {
+    let cap = HISTORY_CAPACITY.load(Ordering::Relaxed).clamp(60, 86_400) as usize;
+    if series.len() > cap {
         series.remove(0);
     }
 }
