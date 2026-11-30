@@ -6,6 +6,9 @@
 
 #![cfg(target_os = "macos")]
 
+mod ioreport;
+mod smc;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CStr;
 use std::ptr;
@@ -17,21 +20,21 @@ use objc2_core_foundation::{
     CFBoolean, CFBundle, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL,
 };
 use objc2_io_kit::{
-    IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperty, IORegistryEntryFromPath,
-    IORegistryEntryGetChildIterator, IORegistryEntryGetName, IOServiceGetMatchingService,
-    IOServiceGetMatchingServices, IOServiceMatching,
+    IOIteratorNext, IOObjectRelease, IORegistryCreateIterator, IORegistryEntryCreateCFProperty,
+    IORegistryEntryFromPath, IORegistryEntryGetChildIterator, IORegistryEntryGetName,
+    IOServiceGetMatchingService, IOServiceGetMatchingServices, IOServiceMatching,
 };
 use uninformer_model::{
     ArchInfo, CapabilitySet, DiskRecord, DiskSnapshot, EnvVar, FieldState, GpuRecord, GpuSnapshot,
     HandleRecord, HardwareNode, MemoryRegion, ModuleRecord, NetworkFlow, NetworkInterface,
-    CoreKind, NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord,
-    ProcessState, SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot, SignatureInfo,
-    SourceKeyValue, SourceState, SourceStatus, SystemSample, ThreadRecord, ACTION_KILL,
-    ACTION_PRIORITY, ACTION_QOS, ACTION_RESUME, ACTION_SUSPEND,
+    CoreKind, NetworkSnapshot, NpuRecord, NpuSnapshot, ProcessAction, ProcessDetails, ProcessKey,
+    ProcessRecord, ProcessState, SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot,
+    SignatureInfo, SourceKeyValue, SourceState, SourceStatus, SystemSample, ThreadRecord,
+    ACTION_KILL, ACTION_PRIORITY, ACTION_QOS, ACTION_RESUME, ACTION_SUSPEND,
 };
 use uninformer_platform::{
-    DiskSource, GpuSource, NetworkSource, Platform, ProcessSource, SensorSource, ServiceSource,
-    SystemSource,
+    DiskSource, GpuSource, NetworkSource, NpuSource, Platform, ProcessSource, SensorSource,
+    ServiceSource, SystemSource,
 };
 
 const PROC_ALL_PIDS: i32 = 1;
@@ -362,15 +365,164 @@ struct ProcArchInfo {
 #[derive(Clone, Copy)]
 struct RusageInfoV6 {
     uuid: [u8; 16],
-    values: [u64; 51],
+    ri_user_time: u64,
+    ri_system_time: u64,
+    ri_pkg_idle_wkups: u64,
+    ri_interrupt_wkups: u64,
+    ri_pageins: u64,
+    ri_wired_size: u64,
+    ri_resident_size: u64,
+    ri_phys_footprint: u64,
+    ri_proc_start_abstime: u64,
+    ri_proc_exit_abstime: u64,
+    ri_child_user_time: u64,
+    ri_child_system_time: u64,
+    ri_child_pkg_idle_wkups: u64,
+    ri_child_interrupt_wkups: u64,
+    ri_child_pageins: u64,
+    ri_child_elapsed_abstime: u64,
+    ri_diskio_bytesread: u64,
+    ri_diskio_byteswritten: u64,
+    ri_cpu_time_qos_default: u64,
+    ri_cpu_time_qos_maintenance: u64,
+    ri_cpu_time_qos_background: u64,
+    ri_cpu_time_qos_utility: u64,
+    ri_cpu_time_qos_legacy: u64,
+    ri_cpu_time_qos_user_initiated: u64,
+    ri_cpu_time_qos_user_interactive: u64,
+    ri_billed_system_time: u64,
+    ri_serviced_system_time: u64,
+    ri_logical_writes: u64,
+    ri_lifetime_max_phys_footprint: u64,
+    ri_instructions: u64,
+    ri_cycles: u64,
+    ri_billed_energy: u64,
+    ri_serviced_energy: u64,
+    ri_interval_max_phys_footprint: u64,
+    ri_runnable_time: u64,
+    ri_flags: u64,
+    ri_user_ptime: u64,
+    ri_system_ptime: u64,
+    ri_pinstructions: u64,
+    ri_pcycles: u64,
+    ri_energy_nj: u64,
+    ri_penergy_nj: u64,
+    ri_secure_time_in_system: u64,
+    ri_secure_ptime_in_system: u64,
+    ri_neural_footprint: u64,
+    ri_lifetime_max_neural_footprint: u64,
+    ri_interval_max_neural_footprint: u64,
+    ri_conclave_footprint: u64,
+    ri_page_wait_time_mach: u64,
+    ri_page_cache_hits: u64,
+    reserved: [u64; 6],
 }
 
 impl Default for RusageInfoV6 {
     fn default() -> Self {
         Self {
             uuid: [0; 16],
-            values: [0; 51],
+            ri_user_time: 0,
+            ri_system_time: 0,
+            ri_pkg_idle_wkups: 0,
+            ri_interrupt_wkups: 0,
+            ri_pageins: 0,
+            ri_wired_size: 0,
+            ri_resident_size: 0,
+            ri_phys_footprint: 0,
+            ri_proc_start_abstime: 0,
+            ri_proc_exit_abstime: 0,
+            ri_child_user_time: 0,
+            ri_child_system_time: 0,
+            ri_child_pkg_idle_wkups: 0,
+            ri_child_interrupt_wkups: 0,
+            ri_child_pageins: 0,
+            ri_child_elapsed_abstime: 0,
+            ri_diskio_bytesread: 0,
+            ri_diskio_byteswritten: 0,
+            ri_cpu_time_qos_default: 0,
+            ri_cpu_time_qos_maintenance: 0,
+            ri_cpu_time_qos_background: 0,
+            ri_cpu_time_qos_utility: 0,
+            ri_cpu_time_qos_legacy: 0,
+            ri_cpu_time_qos_user_initiated: 0,
+            ri_cpu_time_qos_user_interactive: 0,
+            ri_billed_system_time: 0,
+            ri_serviced_system_time: 0,
+            ri_logical_writes: 0,
+            ri_lifetime_max_phys_footprint: 0,
+            ri_instructions: 0,
+            ri_cycles: 0,
+            ri_billed_energy: 0,
+            ri_serviced_energy: 0,
+            ri_interval_max_phys_footprint: 0,
+            ri_runnable_time: 0,
+            ri_flags: 0,
+            ri_user_ptime: 0,
+            ri_system_ptime: 0,
+            ri_pinstructions: 0,
+            ri_pcycles: 0,
+            ri_energy_nj: 0,
+            ri_penergy_nj: 0,
+            ri_secure_time_in_system: 0,
+            ri_secure_ptime_in_system: 0,
+            ri_neural_footprint: 0,
+            ri_lifetime_max_neural_footprint: 0,
+            ri_interval_max_neural_footprint: 0,
+            ri_conclave_footprint: 0,
+            ri_page_wait_time_mach: 0,
+            ri_page_cache_hits: 0,
+            reserved: [0; 6],
         }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<RusageInfoV6>() == 464);
+
+#[cfg(test)]
+mod rusage_layout_tests {
+    use super::RusageInfoV6;
+
+    #[test]
+    fn rusage_v6_matches_sdk_layout() {
+        assert_eq!(std::mem::size_of::<RusageInfoV6>(), 464);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_user_time), 16);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_system_time), 24);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_phys_footprint), 72);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_diskio_bytesread), 144);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_diskio_byteswritten), 152);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_energy_nj), 336);
+    }
+
+    #[test]
+    #[ignore = "requires a live process rusage call"]
+    fn live_energy_delta_is_positive_for_busy_process() {
+        let read = || {
+            let mut rusage = RusageInfoV6::default();
+            let result = unsafe {
+                super::proc_pid_rusage(
+                    std::process::id() as i32,
+                    super::RUSAGE_INFO_V6,
+                    &mut rusage as *mut RusageInfoV6 as *mut libc::c_void,
+                )
+            };
+            assert_eq!(result, 0, "proc_pid_rusage failed");
+            rusage
+        };
+        let before = read();
+        let mut x = 0.0f64;
+        for i in 0..80_000_000u64 {
+            x += (i as f64) * 0.5;
+        }
+        assert!(x.is_finite());
+        let after = read();
+        assert!(
+            after.ri_energy_nj > before.ri_energy_nj,
+            "energy did not increase: {} -> {}",
+            before.ri_energy_nj,
+            after.ri_energy_nj
+        );
+        assert!(after.ri_user_time >= before.ri_user_time);
     }
 }
 
@@ -568,7 +720,11 @@ impl Platform for MacPlatform {
     }
 
     fn sensor_source(&self) -> Box<dyn SensorSource> {
-        Box::new(MacSensorSource)
+        Box::new(MacSensorSource::new())
+    }
+
+    fn npu_source(&self) -> Box<dyn NpuSource> {
+        Box::new(MacNpuSource::new())
     }
 }
 
@@ -763,19 +919,19 @@ impl ProcessSource for MacProcessSource {
             };
 
             let cpu_ns = rusage
-                .map(|r| r.values[0].saturating_add(r.values[1]))
+                .map(|r| r.ri_user_time.saturating_add(r.ri_system_time))
                 .filter(|value| *value > 0)
                 .unwrap_or_else(|| {
                     task.map(|t| t.pti_total_user.saturating_add(t.pti_total_system))
                         .unwrap_or(0)
                 });
             let memory_bytes = rusage
-                .map(|r| r.values[7])
+                .map(|r| r.ri_phys_footprint)
                 .filter(|value| *value > 0)
                 .or_else(|| task.map(|t| t.pti_resident_size))
                 .unwrap_or(0);
-            let disk_read = rusage.map(|r| r.values[16]).unwrap_or(0);
-            let disk_write = rusage.map(|r| r.values[17]).unwrap_or(0);
+            let disk_read = rusage.map(|r| r.ri_diskio_bytesread).unwrap_or(0);
+            let disk_write = rusage.map(|r| r.ri_diskio_byteswritten).unwrap_or(0);
             let threads = task.map(|t| t.pti_threadnum.max(0) as u32).unwrap_or(0);
 
             let (mut cpu_percent, disk_read_bps, disk_write_bps) =
@@ -904,8 +1060,8 @@ impl ProcessSource for MacProcessSource {
                 cpu_per_core_percent,
                 cpu_unavailable,
                 cpu_time_ns: cpu_ns,
-                user_time_ns: rusage.map(|r| r.values[0]).unwrap_or(0),
-                system_time_ns: rusage.map(|r| r.values[1]).unwrap_or(0),
+                user_time_ns: rusage.map(|r| r.ri_user_time).unwrap_or(0),
+                system_time_ns: rusage.map(|r| r.ri_system_time).unwrap_or(0),
                 memory_bytes,
                 resident_bytes: task
                     .map(|t| FieldState::Value(t.pti_resident_size))
@@ -914,7 +1070,7 @@ impl ProcessSource for MacProcessSource {
                     "macOS does not retain a per-process peak resident set".into(),
                 ),
                 private_peak_bytes: rusage
-                    .map(|r| FieldState::Value(r.values[34]))
+                    .map(|r| FieldState::Value(r.ri_lifetime_max_phys_footprint))
                     .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
                 shared_bytes: FieldState::Unavailable(
                     "macOS does not expose a shared working-set split without task_for_pid".into(),
@@ -923,7 +1079,7 @@ impl ProcessSource for MacProcessSource {
                     "macOS exposes disk read bytes, not read operation counts".into(),
                 ),
                 io_write_ops: rusage
-                    .map(|r| FieldState::Value(r.values[27]))
+                    .map(|r| FieldState::Value(r.ri_logical_writes))
                     .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
                 io_other_ops: FieldState::Unavailable(
                     "macOS has no third I/O operation class".into(),
@@ -935,7 +1091,7 @@ impl ProcessSource for MacProcessSource {
                     .map(|t| FieldState::Value(t.pti_csw.max(0) as u64))
                     .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
                 cycles: rusage
-                    .map(|r| FieldState::Value(r.values[30]))
+                    .map(|r| FieldState::Value(r.ri_cycles))
                     .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
                 description: FieldState::Unavailable(
                     "CFBundleDisplayName is not read (bundle plist parsing is not implemented)".into(),
@@ -973,7 +1129,7 @@ impl ProcessSource for MacProcessSource {
                     .map(|t| FieldState::Value(t.pti_pageins.max(0) as u64))
                     .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
                 wakeups: rusage
-                    .map(|r| FieldState::Value(r.values[2].saturating_add(r.values[3])))
+                    .map(|r| FieldState::Value(r.ri_pkg_idle_wkups.saturating_add(r.ri_interrupt_wkups)))
                     .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
                 priority: task
                     .map(|t| FieldState::Value(t.pti_priority))
@@ -1001,7 +1157,7 @@ impl ProcessSource for MacProcessSource {
                 handles,
                 ports,
                 energy_nj: rusage
-                    .map(|r| FieldState::Value(r.values[40]))
+                    .map(|r| FieldState::Value(r.ri_energy_nj))
                     .unwrap_or_else(|| {
                         FieldState::Unavailable("Energy usage is not readable for this process".into())
                     }),
@@ -1023,6 +1179,8 @@ pub struct MacSystemSource {
     previous_cores: Vec<[u64; 4]>,
     previous_disk: Option<(u64, u64, Instant)>,
     previous_net: Option<(u64, u64, Instant)>,
+    smc: Option<smc::Smc>,
+    ane: Option<AneIdentity>,
 }
 
 impl MacSystemSource {
@@ -1031,6 +1189,8 @@ impl MacSystemSource {
             previous_cores: Vec::new(),
             previous_disk: None,
             previous_net: None,
+            smc: smc::Smc::open().ok(),
+            ane: probe_ane(),
         }
     }
 }
@@ -1087,12 +1247,48 @@ impl SystemSource for MacSystemSource {
             disk_write_bps,
             net_rx_bps,
             net_tx_bps,
-            gpu_name: gpu.as_ref().and_then(|gpu| gpu.0.clone()),
-            gpu_percent: gpu.as_ref().map(|gpu| gpu.1),
-            gpu_mem_used: gpu.as_ref().and_then(|gpu| gpu.2),
-            gpu_mem_total: gpu.as_ref().and_then(|gpu| gpu.3),
+            gpu_name: gpu.as_ref().and_then(|gpu| gpu.name.clone()),
+            gpu_percent: gpu.as_ref().and_then(|gpu| gpu.device_percent),
+            gpu_mem_used: gpu.as_ref().and_then(|gpu| gpu.memory_used),
+            gpu_mem_total: None,
             battery_percent: battery.map(|battery| battery.0),
             battery_charging: battery.map(|battery| battery.1),
+            system_power_watts: self
+                .smc
+                .as_mut()
+                .and_then(|smc| smc.read_number("PSTR").ok())
+                .filter(|value| (0.0..=500.0).contains(value))
+                .map(|value| value as f32),
+            npu: self.ane.as_ref().map(|ane| NpuRecord {
+                name: "Apple Neural Engine".to_string(),
+                vendor: "Apple".to_string(),
+                cores: Some(ane.cores),
+                arch: Some(ane.arch.clone()),
+                utilization_percent: FieldState::Unavailable(
+                    "No ANE utilization counter is exposed by macOS".to_string(),
+                ),
+                power_watts: FieldState::Unavailable(
+                    "ANE energy is reported by the NPU source".to_string(),
+                ),
+                memory_bytes: FieldState::Unavailable(
+                    "Unified memory has no separate ANE allocation".to_string(),
+                ),
+                temperature_c: FieldState::Unavailable(
+                    "No ANE temperature sensor is exposed".to_string(),
+                ),
+                driver: FieldState::Value("AppleANE".to_string()),
+                version: ane
+                    .version
+                    .clone()
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| FieldState::Unavailable("ANE version is not exposed".to_string())),
+                sources: vec![source_status(
+                    "ioregistry-ane",
+                    "IODeviceTree ANE properties",
+                    SourceState::Available,
+                    "ANEDevicePropertyNumANECores / TypeANEArchitectureTypeStr",
+                )],
+            }),
         }
     }
 }
@@ -2890,6 +3086,30 @@ fn cf_string_value(dictionary: &CFDictionary, key: &CFString) -> Option<String> 
     value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
+#[derive(Clone, Debug)]
+struct GpuStats {
+    name: Option<String>,
+    cores: Option<u32>,
+    device_percent: Option<f32>,
+    renderer_percent: Option<f32>,
+    tiler_percent: Option<f32>,
+    memory_used: Option<u64>,
+    memory_allocated: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct PhysicalDisk {
+    bsd: String,
+    model: Option<String>,
+    interconnect: Option<String>,
+    medium: Option<String>,
+    size: Option<u64>,
+    read_bytes: u64,
+    write_bytes: u64,
+    internal: Option<bool>,
+    removable: Option<bool>,
+}
+
 mod iokit {
     use super::*;
 
@@ -2927,7 +3147,7 @@ mod iokit {
         Some((read, write))
     }
 
-    pub fn gpu_stats() -> Option<(Option<String>, f32, Option<u64>, Option<u64>)> {
+    pub fn gpu_stats() -> Option<GpuStats> {
         let mut iterator = 0u32;
         let matching = matching(c"IOAccelerator")?;
         if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut iterator) } != 0 {
@@ -2942,16 +3162,30 @@ mod iokit {
             if found.is_none() {
                 if let Some(statistics) = property(entry, "PerformanceStatistics") {
                     if let Some(statistics) = statistics.downcast_ref::<CFDictionary>() {
-                        let percent = cf_number(statistics, "Device Utilization %")
-                            .or_else(|| cf_number(statistics, "Renderer Utilization %"))
-                            .map(|value| value as f32)
-                            .unwrap_or(0.0);
+                        let device = cf_number(statistics, "Device Utilization %")
+                            .map(|value| value as f32);
+                        let renderer = cf_number(statistics, "Renderer Utilization %")
+                            .map(|value| value as f32);
+                        let tiler = cf_number(statistics, "Tiler Utilization %")
+                            .map(|value| value as f32);
                         let used = cf_number(statistics, "In use system memory")
                             .map(|value| value as u64);
-                        let total = cf_number(statistics, "Alloc system memory")
+                        let allocated = cf_number(statistics, "Alloc system memory")
                             .map(|value| value as u64);
                         let name = property_string(entry, "model");
-                        found = Some((name, percent, used, total));
+                        let cores = property(entry, "gpu-core-count")
+                            .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64))
+                            .filter(|value| *value > 0)
+                            .map(|value| value as u32);
+                        found = Some(GpuStats {
+                            name,
+                            cores,
+                            device_percent: device,
+                            renderer_percent: renderer,
+                            tiler_percent: tiler,
+                            memory_used: used,
+                            memory_allocated: allocated,
+                        });
                     }
                 }
             }
@@ -2959,6 +3193,86 @@ mod iokit {
         }
         let _ = IOObjectRelease(iterator);
         found
+    }
+
+    pub fn physical_disks() -> Vec<PhysicalDisk> {
+        let mut disks = Vec::new();
+        let mut iterator = 0u32;
+        let Some(matching) = matching(c"IOBlockStorageDriver") else {
+            return disks;
+        };
+        if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut iterator) } != 0 {
+            return disks;
+        }
+        loop {
+            let driver = IOIteratorNext(iterator);
+            if driver == 0 {
+                break;
+            }
+            let (read_bytes, write_bytes) = match property(driver, "Statistics")
+                .and_then(|value| value.downcast_ref::<CFDictionary>().map(|value| value as *const CFDictionary))
+            {
+                Some(statistics) => unsafe {
+                    (
+                        cf_number(&*statistics, "Bytes (Read)").unwrap_or(0) as u64,
+                        cf_number(&*statistics, "Bytes (Write)").unwrap_or(0) as u64,
+                    )
+                },
+                None => (0, 0),
+            };
+            let model = property_string(driver, "Product Name")
+                .or_else(|| property_string(driver, "Device Name"));
+            let interconnect = property_string(driver, "Physical Interconnect")
+                .or_else(|| property_string(driver, "Physical Interconnect Type"));
+            let medium = property_string(driver, "Medium Type");
+            let mut children = 0u32;
+            let mut plane = [0i8; 128];
+            for (index, byte) in b"IOService\0".iter().enumerate() {
+                plane[index] = *byte as i8;
+            }
+            if unsafe {
+                IORegistryEntryGetChildIterator(driver, &mut plane, &mut children)
+            } == 0
+            {
+                loop {
+                    let media = IOIteratorNext(children);
+                    if media == 0 {
+                        break;
+                    }
+                    let whole = property(media, "Whole")
+                        .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+                        .unwrap_or(false);
+                    if whole {
+                        if let Some(bsd) = property_string(media, "BSD Name") {
+                            let size = property(media, "Size")
+                                .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64))
+                                .filter(|value| *value > 0)
+                                .map(|value| value as u64);
+                            let internal = property(media, "Internal")
+                                .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool));
+                            let removable = property(media, "Removable")
+                                .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool));
+                            disks.push(PhysicalDisk {
+                                bsd,
+                                model: model.clone(),
+                                interconnect: interconnect.clone(),
+                                medium: medium.clone(),
+                                size,
+                                read_bytes,
+                                write_bytes,
+                                internal,
+                                removable,
+                            });
+                        }
+                    }
+                    let _ = IOObjectRelease(media);
+                }
+                let _ = IOObjectRelease(children);
+            }
+            let _ = IOObjectRelease(driver);
+        }
+        let _ = IOObjectRelease(iterator);
+        disks
     }
 
     pub fn battery_stats() -> Option<(u8, bool)> {
@@ -3092,6 +3406,15 @@ fn network_interfaces() -> Vec<NetworkInterface> {
             let position = *index.entry(name.clone()).or_insert_with(|| {
                 let position = interfaces.len();
                 interfaces.push(NetworkInterface {
+                    kind: interface_kind(&name),
+                    mac: FieldState::Unavailable("MAC address was not sampled".into()),
+                    mtu: 0,
+                    link_speed_mbps: None,
+                    media: FieldState::Unavailable("Link media is not exposed by getifaddrs".into()),
+                    rx_errors: 0,
+                    tx_errors: 0,
+                    drops: 0,
+                    collisions: 0,
                     name,
                     addresses: Vec::new(),
                     up: interface.ifa_flags & IFF_UP as u32 != 0,
@@ -3112,6 +3435,22 @@ fn network_interfaces() -> Vec<NetworkInterface> {
                     let data = &*(interface.ifa_data as *const IfData);
                     entry.rx_bytes = data.ifi_ibytes as u64;
                     entry.tx_bytes = data.ifi_obytes as u64;
+                    entry.mtu = data.ifi_mtu;
+                    entry.link_speed_mbps = (data.ifi_baudrate > 0)
+                        .then_some(data.ifi_baudrate / 1_000_000);
+                    entry.rx_errors = data.ifi_ierrors as u64;
+                    entry.tx_errors = data.ifi_oerrors as u64;
+                    entry.drops = data.ifi_iqdrops as u64;
+                    entry.collisions = data.ifi_collisions as u64;
+                    if let Some(mac) = link_mac(interface.ifa_addr) {
+                        entry.mac = if mac == "02:00:00:00:00:00" {
+                            FieldState::Unavailable(
+                                "MAC address is hidden for non-privileged callers".to_string(),
+                            )
+                        } else {
+                            FieldState::Value(mac)
+                        };
+                    }
                 } else if family == AF_INET || family == AF_INET6 {
                     if let Some(address) = sockaddr_host(interface.ifa_addr) {
                         if !entry.addresses.contains(&address) {
@@ -3125,6 +3464,48 @@ fn network_interfaces() -> Vec<NetworkInterface> {
     }
     unsafe { libc::freeifaddrs(current) };
     interfaces
+}
+
+fn interface_kind(name: &str) -> String {
+    if name == "lo0" {
+        "Loopback"
+    } else if name.starts_with("en") {
+        "Ethernet / Wi-Fi"
+    } else if name.starts_with("utun")
+        || name.starts_with("ipsec")
+        || name.starts_with("ppp")
+        || name.starts_with("tap")
+    {
+        "VPN / tunnel"
+    } else if name.starts_with("awdl") || name.starts_with("llw") {
+        "Peer-to-peer"
+    } else if name.starts_with("bridge") {
+        "Bridge"
+    } else if name.starts_with("gif") || name.starts_with("stf") {
+        "Tunnel"
+    } else {
+        "Other"
+    }
+    .to_string()
+}
+
+fn link_mac(address: *const libc::sockaddr) -> Option<String> {
+    if address.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, 20) };
+    let length = bytes[5] as usize;
+    let address_length = bytes[6] as usize;
+    if address_length != 6 || 8 + length + 6 > bytes.len() {
+        return None;
+    }
+    let mac = &bytes[8 + length..8 + length + 6];
+    Some(
+        mac.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
 }
 
 fn sockaddr_host(address: *const libc::sockaddr) -> Option<String> {
@@ -3217,11 +3598,15 @@ impl ServiceSource for MacServiceSource {
 
 struct MacDiskSource {
     previous: Option<(u64, u64, Instant)>,
+    per_disk: HashMap<String, (u64, u64, Instant)>,
 }
 
 impl MacDiskSource {
     fn new() -> Self {
-        Self { previous: None }
+        Self {
+            previous: None,
+            per_disk: HashMap::new(),
+        }
     }
 }
 
@@ -3230,6 +3615,27 @@ impl DiskSource for MacDiskSource {
         let now = Instant::now();
         let (global_read, global_write) = iokit::disk_bytes().unwrap_or((0, 0));
         let (read_bps, write_bps) = rate_pair(&mut self.previous, global_read, global_write, now);
+        let physical = iokit::physical_disks();
+        let mut physical_rates: HashMap<String, (f64, f64)> = HashMap::new();
+        for disk in &physical {
+            let rate = match self.per_disk.get(&disk.bsd) {
+                Some((old_read, old_write, at)) => {
+                    let elapsed = now.duration_since(*at).as_secs_f64();
+                    if elapsed > 0.0 {
+                        (
+                            disk.read_bytes.saturating_sub(*old_read) as f64 / elapsed,
+                            disk.write_bytes.saturating_sub(*old_write) as f64 / elapsed,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+                None => (0.0, 0.0),
+            };
+            self.per_disk
+                .insert(disk.bsd.clone(), (disk.read_bytes, disk.write_bytes, now));
+            physical_rates.insert(disk.bsd.clone(), rate);
+        }
         let mut mounts: *mut libc::statfs = ptr::null_mut();
         let count = unsafe { libc::getmntinfo(&mut mounts, 2) };
         if count <= 0 || mounts.is_null() {
@@ -3256,6 +3662,11 @@ impl DiskSource for MacDiskSource {
             let free = stat.f_bavail.saturating_mul(stat.f_bsize as u64);
             let used = total.saturating_sub(free);
             let boot_volume = mount == "/";
+            let bsd = device.rsplit('/').next().unwrap_or(&device).to_string();
+            let matched = physical
+                .iter()
+                .find(|physical| bsd == physical.bsd || bsd.starts_with(&physical.bsd))
+                .cloned();
             disks.push(DiskRecord {
                 device: device.clone(),
                 mount: FieldState::Value(mount),
@@ -3279,7 +3690,67 @@ impl DiskSource for MacDiskSource {
                             .to_string(),
                     )
                 },
-                model: FieldState::Unavailable("Device model is not exposed per mount".to_string()),
+                model: matched
+                    .as_ref()
+                    .and_then(|disk| disk.model.clone())
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("Device model is not exposed per mount".to_string())
+                    }),
+                media: matched
+                    .as_ref()
+                    .and_then(|disk| disk.medium.clone())
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("Media type is not exposed per mount".to_string())
+                    }),
+                interconnect: matched
+                    .as_ref()
+                    .and_then(|disk| disk.interconnect.clone())
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("Interconnect is not exposed per mount".to_string())
+                    }),
+                internal: matched.as_ref().and_then(|disk| disk.internal),
+                removable: matched.as_ref().and_then(|disk| disk.removable),
+                smart: FieldState::Unavailable(
+                    "SMART requires the privileged helper on macOS".to_string(),
+                ),
+            });
+        }
+        for disk in &physical {
+            let (read, write) = physical_rates
+                .get(&disk.bsd)
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            disks.push(DiskRecord {
+                device: disk.bsd.clone(),
+                mount: FieldState::Unavailable("Physical disk (not a mount)".to_string()),
+                filesystem: FieldState::Unavailable("Physical disk".to_string()),
+                total_bytes: disk.size.map(FieldState::Value).unwrap_or_else(|| {
+                    FieldState::Unavailable("Disk size is not exposed".to_string())
+                }),
+                used_bytes: FieldState::Unavailable("Physical disk usage needs a mount".to_string()),
+                free_bytes: FieldState::Unavailable("Physical disk usage needs a mount".to_string()),
+                read_bps: FieldState::Value(read),
+                write_bps: FieldState::Value(write),
+                model: disk
+                    .model
+                    .clone()
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| FieldState::Unavailable("Disk model is not exposed".to_string())),
+                media: disk
+                    .medium
+                    .clone()
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| FieldState::Unavailable("Media type is not exposed".to_string())),
+                interconnect: disk
+                    .interconnect
+                    .clone()
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| FieldState::Unavailable("Interconnect is not exposed".to_string())),
+                internal: disk.internal,
+                removable: disk.removable,
                 smart: FieldState::Unavailable(
                     "SMART requires the privileged helper on macOS".to_string(),
                 ),
@@ -3310,26 +3781,57 @@ struct MacGpuSource;
 impl GpuSource for MacGpuSource {
     fn sample(&mut self) -> GpuSnapshot {
         match iokit::gpu_stats() {
-            Some((name, percent, used, total)) => GpuSnapshot {
+            Some(gpu) => GpuSnapshot {
                 generation: 0,
                 sampled_at: Some(Instant::now()),
                 adapters: vec![GpuRecord {
-                    name: name.unwrap_or_else(|| "GPU".to_string()),
+                    name: gpu.name.unwrap_or_else(|| "GPU".to_string()),
                     adapter: "0".to_string(),
-                    utilization_percent: FieldState::Value(percent),
-                    memory_used: used.map(FieldState::Value).unwrap_or_else(|| {
-                        FieldState::Unavailable("GPU memory usage is not exposed".to_string())
-                    }),
-                    memory_total: total.map(FieldState::Value).unwrap_or_else(|| {
-                        FieldState::Unavailable("GPU memory total is not exposed".to_string())
-                    }),
+                    cores: gpu.cores,
+                    utilization_percent: gpu
+                        .device_percent
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| FieldState::Unavailable("Device utilization is not exposed".into())),
+                    renderer_percent: gpu
+                        .renderer_percent
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| FieldState::Unavailable("Renderer utilization is not exposed".into())),
+                    tiler_percent: gpu
+                        .tiler_percent
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| FieldState::Unavailable("Tiler utilization is not exposed".into())),
+                    memory_used: gpu
+                        .memory_used
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| FieldState::Unavailable("GPU memory usage is not exposed".into())),
+                    memory_allocated: gpu
+                        .memory_allocated
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| FieldState::Unavailable("Allocated GPU memory is not exposed".into())),
+                    memory_total: FieldState::Unavailable(
+                        "Unified memory has no separate GPU total".to_string(),
+                    ),
+                    power_watts: FieldState::Unavailable(
+                        "GPU power is reported by the Sensor source (IOReport GPU Energy)".to_string(),
+                    ),
+                    temperature_c: FieldState::Unavailable(
+                        "GPU temperature is reported by the Sensor source when SMC exposes Tg*".to_string(),
+                    ),
                 }],
-                sources: vec![source_status(
-                    "ioaccelerator",
-                    "IOAccelerator",
-                    SourceState::Available,
-                    "PerformanceStatistics",
-                )],
+                sources: vec![
+                    source_status(
+                        "ioaccelerator",
+                        "IOAccelerator",
+                        SourceState::Available,
+                        "PerformanceStatistics",
+                    ),
+                    source_status(
+                        "ioreport",
+                        "IOReport GPU energy",
+                        SourceState::Available,
+                        "GPU Energy is sampled by the sensor source",
+                    ),
+                ],
                 unavailable: None,
             },
             None => GpuSnapshot {
@@ -3339,7 +3841,7 @@ impl GpuSource for MacGpuSource {
                 sources: vec![source_status(
                     "ioaccelerator",
                     "IOAccelerator",
-                    SourceState::Denied,
+                    SourceState::Unsupported,
                     "No IOAccelerator service is readable",
                 )],
                 unavailable: Some("No IOAccelerator service is readable".to_string()),
@@ -3348,108 +3850,621 @@ impl GpuSource for MacGpuSource {
     }
 }
 
-struct MacSensorSource;
+struct MacNpuSource {
+    ane: Option<AneIdentity>,
+    ioreport: ioreport::IoReportSampler,
+}
 
-impl SensorSource for MacSensorSource {
-    fn sample(&mut self) -> SensorSnapshot {
-        let mut sensors = Vec::new();
-        if let Some((percent, charging)) = iokit::battery_stats() {
-            sensors.push(SensorRecord {
-                name: "Battery charge".to_string(),
-                value: FieldState::Value(percent as f64),
-                unit: "%".to_string(),
-                source: "AppleSmartBattery".to_string(),
-            });
-            sensors.push(SensorRecord {
-                name: "Battery charging".to_string(),
-                value: FieldState::Value(if charging { 1.0 } else { 0.0 }),
-                unit: "bool".to_string(),
-                source: "AppleSmartBattery".to_string(),
-            });
-        } else {
-            sensors.push(SensorRecord {
-                name: "Battery".to_string(),
-                value: FieldState::Unavailable(
-                    "No AppleSmartBattery service is present on this host".to_string(),
-                ),
-                unit: "%".to_string(),
-                source: "IOKit".to_string(),
-            });
+impl MacNpuSource {
+    fn new() -> Self {
+        Self {
+            ane: probe_ane(),
+            ioreport: ioreport::IoReportSampler::new(),
         }
-        if let Some((_, percent, _, _)) = iokit::gpu_stats() {
-            sensors.push(SensorRecord {
-                name: "GPU utilization".to_string(),
-                value: FieldState::Value(percent as f64),
-                unit: "%".to_string(),
-                source: "IOAccelerator".to_string(),
+    }
+}
+
+impl NpuSource for MacNpuSource {
+    fn sample(&mut self) -> NpuSnapshot {
+        let now = Instant::now();
+        let Some(ane) = self.ane.clone() else {
+            return NpuSnapshot {
+                generation: 0,
+                sampled_at: Some(now),
+                devices: Vec::new(),
+                sources: vec![source_status(
+                    "ioregistry-ane",
+                    "IODeviceTree ANE properties",
+                    SourceState::Unsupported,
+                    "No ANEDevicePropertyNumANECores property is present",
+                )],
+                unavailable: Some("No Apple Neural Engine is exposed on this host".to_string()),
+            };
+        };
+        let report = self.ioreport.sample();
+        let power = report
+            .ane_watts
+            .filter(|value| *value > 0.0)
+            .map(|value| FieldState::Value(value as f32))
+            .unwrap_or_else(|| {
+                FieldState::Unavailable(
+                    "IOReport ANE energy channel returned zero (frozen or not exposed)".to_string(),
+                )
             });
-        }
-        for (name, reason) in [
-            (
-                "CPU temperature",
-                "IOHID temperature sensors require entitlement or the privileged helper",
-            ),
-            (
-                "Fan speed",
-                "SMC fan sensors require the privileged helper",
-            ),
-            (
-                "Power draw",
-                "IOReport power channels require entitlement or the privileged helper",
-            ),
-        ] {
-            sensors.push(SensorRecord {
-                name: name.to_string(),
-                value: FieldState::Unavailable(reason.to_string()),
-                unit: "—".to_string(),
-                source: "blocked".to_string(),
-            });
-        }
-        let cpu = sysctl_string(b"machdep.cpu.brand_string").unwrap_or_else(|| "CPU".to_string());
-        let model = sysctl_string(b"hw.model").unwrap_or_else(|| "Mac".to_string());
-        let gpu = iokit::gpu_stats()
-            .and_then(|value| value.0)
-            .unwrap_or_else(|| "GPU".to_string());
-        let hardware = vec![
-            HardwareNode {
-                name: cpu,
-                detail: FieldState::Value(model),
-                children: Vec::new(),
-            },
-            HardwareNode {
-                name: gpu,
-                detail: FieldState::Unavailable("Adapter identity is read from IOAccelerator".to_string()),
-                children: Vec::new(),
-            },
-        ];
-        let raw = vec![
-            SourceKeyValue {
-                source: "IOKit".to_string(),
-                key: "battery.present".to_string(),
-                value: iokit::battery_stats().is_some().to_string(),
-            },
-            SourceKeyValue {
-                source: "IOKit".to_string(),
-                key: "gpu.present".to_string(),
-                value: iokit::gpu_stats().is_some().to_string(),
-            },
-        ];
-        SensorSnapshot {
+        NpuSnapshot {
             generation: 0,
-            sampled_at: Some(Instant::now()),
-            sensors,
-            hardware,
+            sampled_at: Some(now),
+            devices: vec![NpuRecord {
+                name: "Apple Neural Engine".to_string(),
+                vendor: "Apple".to_string(),
+                cores: Some(ane.cores),
+                arch: Some(ane.arch.clone()),
+                utilization_percent: FieldState::Unavailable(
+                    "No ANE utilization counter is exposed by macOS; only identity and measured energy are shown"
+                        .to_string(),
+                ),
+                power_watts: power,
+                memory_bytes: FieldState::Unavailable(
+                    "Unified memory has no separate ANE allocation counter".to_string(),
+                ),
+                temperature_c: FieldState::Unavailable(
+                    "No ANE temperature sensor is exposed".to_string(),
+                ),
+                driver: FieldState::Value("AppleANE".to_string()),
+                version: ane
+                    .version
+                    .clone()
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("ANE version is not exposed".to_string())
+                    }),
+                sources: vec![
+                    source_status(
+                        "ioregistry-ane",
+                        "IODeviceTree ANE properties",
+                        SourceState::Available,
+                        "ANEDevicePropertyNumANECores / TypeANEArchitectureTypeStr",
+                    ),
+                    source_status(
+                        "ioreport-ane",
+                        "IOReport ANE energy",
+                        if report.ane_watts.is_some() {
+                            SourceState::Available
+                        } else {
+                            SourceState::Unsupported
+                        },
+                        if report.ane_watts.is_some() {
+                            "Energy Model ANE channel"
+                        } else {
+                            "ANE energy channel returned zero or is absent"
+                        },
+                    ),
+                    source_status(
+                        "ane-utilization",
+                        "ANE utilization",
+                        SourceState::Unsupported,
+                        "No per-ANE utilization counter is exposed",
+                    ),
+                ],
+            }],
             sources: vec![
-                source_status("iokit-battery", "IOKit battery", SourceState::Available, "AppleSmartBattery"),
-                source_status("ioaccelerator", "IOAccelerator", SourceState::Available, "GPU utilization"),
-                source_status("iohid", "IOHID sensors", SourceState::Denied, "Requires entitlement or helper"),
-                source_status("smc", "SMC", SourceState::Denied, "Requires privileged helper"),
-                source_status("ioreport", "IOReport power", SourceState::Denied, "Requires entitlement or helper"),
+                source_status(
+                    "ioregistry-ane",
+                    "IODeviceTree ANE properties",
+                    SourceState::Available,
+                    "Identity and core count",
+                ),
+                source_status(
+                    "ioreport-ane",
+                    "IOReport ANE energy",
+                    if report.ane_watts.is_some() {
+                        SourceState::Available
+                    } else {
+                        SourceState::Unsupported
+                    },
+                    "Energy Model ANE channel",
+                ),
             ],
-            raw,
             unavailable: None,
         }
     }
+}
+
+struct MacSensorSource {
+    smc: Option<smc::Smc>,
+    smc_error: Option<String>,
+    ioreport: ioreport::IoReportSampler,
+    extrema: HashMap<String, (f64, f64)>,
+    raw_cache: Option<(Instant, Vec<SourceKeyValue>)>,
+}
+
+impl MacSensorSource {
+    fn new() -> Self {
+        let (smc, smc_error) = match smc::Smc::open() {
+            Ok(smc) => (Some(smc), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            smc,
+            smc_error,
+            ioreport: ioreport::IoReportSampler::new(),
+            extrema: HashMap::new(),
+            raw_cache: None,
+        }
+    }
+
+    fn record(
+        extrema: &mut HashMap<String, (f64, f64)>,
+        sensors: &mut Vec<SensorRecord>,
+        name: impl Into<String>,
+        key: Option<String>,
+        category: &str,
+        value: FieldState<f64>,
+        unit: &str,
+        source: &str,
+        now: Instant,
+    ) {
+        let name = name.into();
+        let (min, max) = match value.value().copied() {
+            Some(value) if value.is_finite() => {
+                let entry = extrema.entry(name.clone()).or_insert((value, value));
+                entry.0 = entry.0.min(value);
+                entry.1 = entry.1.max(value);
+                (Some(entry.0), Some(entry.1))
+            }
+            _ => (None, None),
+        };
+        sensors.push(SensorRecord {
+            name,
+            key,
+            category: category.to_string(),
+            value,
+            unit: unit.to_string(),
+            source: source.to_string(),
+            min,
+            max,
+            acquired_at: Some(now),
+        });
+    }
+
+    fn smc_sensors(&mut self, sensors: &mut Vec<SensorRecord>, raw: &mut Vec<SourceKeyValue>, now: Instant) -> (usize, usize) {
+        let Some(smc) = self.smc.as_mut() else {
+            return (0, 0);
+        };
+        let keys = match smc.keys() {
+            Ok(keys) => keys.to_vec(),
+            Err(error) => {
+                self.smc_error = Some(error);
+                return (0, 0);
+            }
+        };
+        let key_count = keys.len();
+        let mut selected = 0usize;
+        let mut temperatures = Vec::new();
+        let mut power_fixed = Vec::new();
+        let mut power_candidates = Vec::new();
+        let mut voltages: HashMap<String, f64> = HashMap::new();
+        let mut currents: HashMap<String, f64> = HashMap::new();
+        let mut fans = Vec::new();
+        let mut known = HashSet::new();
+
+        for key in &keys {
+            let bytes = key.as_bytes();
+            if bytes.len() != 4 {
+                continue;
+            }
+            // Temperatures: T* except T*SP setpoints. Values outside 5..125 C
+            // are not temperatures and stay visible only in raw diagnostics.
+            if key.starts_with('T') && &key[2..] != "SP" {
+                if let Ok(value) = smc.read_number(key) {
+                    if (5.0..=125.0).contains(&value) {
+                        known.insert(key.clone());
+                        temperatures.push((key.clone(), value));
+                        selected += 1;
+                    }
+                }
+                continue;
+            }
+            if matches!(key.as_str(), "PSTR" | "PDTR" | "PPBR") {
+                if let Ok(value) = smc.read_number(key) {
+                    if (0.0..=500.0).contains(&value) {
+                        known.insert(key.clone());
+                        power_fixed.push((key.clone(), value));
+                        selected += 1;
+                    }
+                }
+                continue;
+            }
+            if key.starts_with('P') {
+                if let Ok(value) = smc.read_number(key) {
+                    if (0.0..=500.0).contains(&value) {
+                        power_candidates.push((key.clone(), value));
+                    }
+                }
+                continue;
+            }
+            if key.starts_with('V') {
+                if let Ok(value) = smc.read_number(key) {
+                    if (0.0..=60.0).contains(&value) {
+                        known.insert(key.clone());
+                        voltages.insert(key[1..].to_string(), value);
+                        selected += 1;
+                    }
+                }
+                continue;
+            }
+            if key.starts_with('I') {
+                if let Ok(value) = smc.read_number(key) {
+                    if (0.0..=50.0).contains(&value) {
+                        known.insert(key.clone());
+                        currents.insert(key[1..].to_string(), value);
+                        selected += 1;
+                    }
+                }
+                continue;
+            }
+            if key == "FNum" {
+                if let Ok(value) = smc.read_number(key) {
+                    known.insert(key.clone());
+                    fans.push((key.clone(), value, "count"));
+                    selected += 1;
+                }
+                continue;
+            }
+            if key.starts_with('F') && key.ends_with("Ac") {
+                if let Ok(value) = smc.read_number(key) {
+                    if (0.0..=15_000.0).contains(&value) {
+                        known.insert(key.clone());
+                        fans.push((key.clone(), value, "RPM"));
+                        selected += 1;
+                    }
+                }
+                continue;
+            }
+            if key.starts_with('F') && (key.ends_with("Mn") || key.ends_with("Mx")) {
+                if let Ok(value) = smc.read_number(key) {
+                    if (0.0..=15_000.0).contains(&value) {
+                        known.insert(key.clone());
+                        fans.push((key.clone(), value, "RPM limit"));
+                        selected += 1;
+                    }
+                }
+                continue;
+            }
+        }
+
+        for (key, value) in temperatures {
+            Self::record(&mut self.extrema, sensors, format!("SMC temperature {key}"), Some(key), "temperature", FieldState::Value(value), "°C", "AppleSMC", now);
+        }
+        for (key, value) in power_fixed {
+            Self::record(&mut self.extrema, sensors, format!("SMC power {key}"), Some(key), "power", FieldState::Value(value), "W", "AppleSMC", now);
+        }
+        for (key, value) in power_candidates {
+            let suffix = &key[1..];
+            let verified = match (voltages.get(suffix), currents.get(suffix)) {
+                (Some(volts), Some(amps)) => {
+                    *volts > 0.0
+                        && *amps >= 0.0
+                        && (value - volts * amps).abs() <= (volts * amps * 0.6).max(0.25)
+                }
+                _ => false,
+            };
+            if verified {
+                selected += 1;
+                Self::record(&mut self.extrema, sensors, format!("SMC power rail {key}"), Some(key), "power", FieldState::Value(value), "W", "AppleSMC", now);
+            }
+        }
+        for (suffix, value) in voltages {
+            Self::record(&mut self.extrema, sensors, format!("SMC voltage V{suffix}"), Some(format!("V{suffix}")), "voltage", FieldState::Value(value), "V", "AppleSMC", now);
+        }
+        for (suffix, value) in currents {
+            Self::record(&mut self.extrema, sensors, format!("SMC current I{suffix}"), Some(format!("I{suffix}")), "current", FieldState::Value(value), "A", "AppleSMC", now);
+        }
+        for (key, value, unit) in fans {
+            Self::record(&mut self.extrema, sensors, format!("SMC fan {key}"), Some(key), "fan", FieldState::Value(value), unit, "AppleSMC", now);
+        }
+
+        // Unknown keys stay visible in raw diagnostics. Reading all of them is
+        // expensive (~90 ms), so refresh at most every 15 seconds.
+        let refresh = self
+            .raw_cache
+            .as_ref()
+            .is_none_or(|(at, _)| now.duration_since(*at) >= std::time::Duration::from_secs(15));
+        if refresh {
+            let mut unknown = Vec::new();
+            for key in &keys {
+                if known.contains(key) {
+                    continue;
+                }
+                let Ok(reading) = smc.read(key) else {
+                    continue;
+                };
+                let value = match reading.meta.data_type.as_str() {
+                    "{fds" => format!(
+                        "type={{fds}} size={} descriptor={}",
+                        reading.meta.data_size,
+                        smc::printable_descriptor(&reading.bytes)
+                    ),
+                    _ => match reading.number() {
+                        Ok(number) => format!(
+                            "type={} size={} value={number}",
+                            reading.meta.data_type.trim(),
+                            reading.meta.data_size
+                        ),
+                        Err(error) => format!(
+                            "type={} size={} raw={} ({error})",
+                            reading.meta.data_type.trim(),
+                            reading.meta.data_size,
+                            smc::hex(&reading.bytes)
+                        ),
+                    },
+                };
+                unknown.push(SourceKeyValue {
+                    source: "AppleSMC".to_string(),
+                    key: key.clone(),
+                    value,
+                });
+            }
+            self.raw_cache = Some((now, unknown));
+        }
+        if let Some((_, cached)) = &self.raw_cache {
+            raw.extend(cached.iter().cloned());
+        }
+        if let Some(error) = &self.smc_error {
+            raw.push(SourceKeyValue {
+                source: "AppleSMC".to_string(),
+                key: "open.error".to_string(),
+                value: error.clone(),
+            });
+        }
+        (key_count, selected)
+    }
+}
+
+// The sampler is owned by one sampler thread; SMC/IOReport handles are not
+// shared across threads, so the raw CF pointers never escape that ownership.
+unsafe impl Send for MacSensorSource {}
+
+impl SensorSource for MacSensorSource {
+    fn sample(&mut self) -> SensorSnapshot {
+        let now = Instant::now();
+        let mut sensors = Vec::new();
+        let mut raw = Vec::new();
+
+        let (smc_keys, smc_selected) = self.smc_sensors(&mut sensors, &mut raw, now);
+        let report = self.ioreport.sample();
+        if let Some(watts) = report.gpu_watts {
+            Self::record(&mut self.extrema, &mut sensors, "GPU power (IOReport GPU Energy)", Some("GPU Energy".to_string()), "power", FieldState::Value(watts), "W", "IOReport Energy Model", now);
+        } else {
+            Self::record(&mut self.extrema, &mut sensors, "GPU power (IOReport GPU Energy)", Some("GPU Energy".to_string()), "power", FieldState::Unavailable(report.notes.first().cloned().unwrap_or_else(|| "GPU Energy channel is not present".to_string())), "W", "IOReport Energy Model", now);
+        }
+        for (name, watts, reason) in [
+            ("CPU power (IOReport)", report.cpu_watts, "CPU Energy channel returned zero (frozen for non-Apple processes)"),
+            ("ANE power (IOReport)", report.ane_watts, "ANE energy channel returned zero (frozen or not exposed)"),
+            ("DRAM power (IOReport)", report.dram_watts, "DRAM energy channel returned zero (frozen or not exposed)"),
+        ] {
+            let value = watts
+                .filter(|value| *value > 0.0)
+                .map(FieldState::Value)
+                .unwrap_or_else(|| FieldState::Unavailable(reason.to_string()));
+            Self::record(&mut self.extrema, &mut sensors, name, None, "power", value, "W", "IOReport Energy Model", now);
+        }
+        for state in &report.cpu_states {
+            let total: u64 = report
+                .cpu_states
+                .iter()
+                .filter(|row| row.cluster == state.cluster)
+                .map(|row| row.residency)
+                .sum();
+            let percent = if total > 0 {
+                state.residency as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            Self::record(
+                &mut self.extrema,
+                &mut sensors,
+                format!("{} P-state {}", state.cluster, state.state),
+                Some(state.cluster.clone()),
+                "frequency",
+                FieldState::Value(percent),
+                "% residency",
+                "IOReport CPU Stats",
+                now,
+            );
+        }
+        for state in &report.gpu_states {
+            let total: u64 = report
+                .gpu_states
+                .iter()
+                .filter(|row| row.cluster == state.cluster)
+                .map(|row| row.residency)
+                .sum();
+            let percent = if total > 0 {
+                state.residency as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            Self::record(
+                &mut self.extrema,
+                &mut sensors,
+                format!("GPU P-state {}", state.state),
+                Some("GPUPH".to_string()),
+                "frequency",
+                FieldState::Value(percent),
+                "% residency",
+                "IOReport GPU Stats",
+                now,
+            );
+        }
+        for note in &report.notes {
+            raw.push(SourceKeyValue {
+                source: "IOReport".to_string(),
+                key: "note".to_string(),
+                value: note.clone(),
+            });
+        }
+        raw.push(SourceKeyValue {
+            source: "IOReport".to_string(),
+            key: "cpu.frequency_states".to_string(),
+            value: report.cpu_states.len().to_string(),
+        });
+        raw.push(SourceKeyValue {
+            source: "IOReport".to_string(),
+            key: "gpu.frequency_states".to_string(),
+            value: report.gpu_states.len().to_string(),
+        });
+
+        let ane = probe_ane();
+        let mut hardware = vec![HardwareNode {
+            name: sysctl_string(b"machdep.cpu.brand_string").unwrap_or_else(|| "CPU".to_string()),
+            detail: FieldState::Value(sysctl_string(b"hw.model").unwrap_or_else(|| "Mac".to_string())),
+            children: Vec::new(),
+        }];
+        if let Some(gpu) = iokit::gpu_stats() {
+            hardware.push(HardwareNode {
+                name: gpu.name.unwrap_or_else(|| "GPU".to_string()),
+                detail: FieldState::Value("IOAccelerator".to_string()),
+                children: Vec::new(),
+            });
+        }
+        if let Some(ane) = &ane {
+            hardware.push(HardwareNode {
+                name: "Apple Neural Engine".to_string(),
+                detail: FieldState::Value(format!(
+                    "{} cores · {}{}",
+                    ane.cores,
+                    ane.arch,
+                    ane.version
+                        .as_ref()
+                        .map(|version| format!(" · version {version}"))
+                        .unwrap_or_default()
+                )),
+                children: Vec::new(),
+            });
+        }
+
+        let mut sources = Vec::new();
+        if self.smc.is_some() {
+            sources.push(source_status(
+                "smc",
+                "AppleSMC (read-only user client)",
+                SourceState::Available,
+                &format!("{smc_keys} keys, {smc_selected} classified sensor readings"),
+            ));
+        } else {
+            sources.push(source_status(
+                "smc",
+                "AppleSMC",
+                SourceState::Unsupported,
+                self.smc_error.as_deref().unwrap_or("AppleSMC endpoint is not present"),
+            ));
+        }
+        sources.push(source_status(
+            "ioreport-gpu-energy",
+            "IOReport GPU Energy",
+            if report.gpu_watts.is_some() { SourceState::Available } else { SourceState::Unsupported },
+            if report.gpu_watts.is_some() {
+                "Energy Model `GPU Energy` (nJ)"
+            } else {
+                "Energy Model `GPU Energy` did not return a usable channel"
+            },
+        ));
+        sources.push(source_status(
+            "ioreport-cpu-energy",
+            "IOReport CPU/ANE/DRAM Energy",
+            SourceState::Denied,
+            "CPU/ANE/DRAM Energy Model channels return zero for non-Apple processes on macOS 27",
+        ));
+        sources.push(source_status(
+            "ioreport-states",
+            "IOReport P-state residency",
+            if report.cpu_states.is_empty() && report.gpu_states.is_empty() { SourceState::Unsupported } else { SourceState::Available },
+            "CPU Stats / GPU Stats state residency",
+        ));
+        sources.push(source_status(
+            "iohid",
+            "IOHID thermal services",
+            SourceState::Denied,
+            "IOHIDEventSystemClient thermal keys are not implemented; SMC and IOReport values are shown instead",
+        ));
+        if let Some(ane) = &ane {
+            raw.push(SourceKeyValue {
+                source: "IORegistry".to_string(),
+                key: "ane.cores".to_string(),
+                value: ane.cores.to_string(),
+            });
+            raw.push(SourceKeyValue {
+                source: "IORegistry".to_string(),
+                key: "ane.arch".to_string(),
+                value: ane.arch.clone(),
+            });
+        }
+
+        let unavailable = if self.smc.is_none() && !self.ioreport.available() {
+            Some("No native sensor source is available on this host".to_string())
+        } else {
+            None
+        };
+        SensorSnapshot {
+            generation: 0,
+            sampled_at: Some(now),
+            sensors,
+            hardware,
+            sources,
+            raw,
+            unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AneIdentity {
+    cores: u32,
+    arch: String,
+    version: Option<String>,
+}
+
+fn probe_ane() -> Option<AneIdentity> {
+    let mut iterator = 0u32;
+    let mut plane = [0i8; 128];
+    for (index, byte) in b"IOService\0".iter().enumerate() {
+        plane[index] = *byte as i8;
+    }
+    if unsafe { IORegistryCreateIterator(0, &mut plane, 1, &mut iterator) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    loop {
+        let entry = unsafe { IOIteratorNext(iterator) };
+        if entry == 0 {
+            break;
+        }
+        if found.is_none() {
+            if let Some(props) = property(entry, "DeviceProperties") {
+                if let Some(props) = props.downcast_ref::<CFDictionary>() {
+                    let cores = cf_number(props, "ANEDevicePropertyNumANECores");
+                    if let Some(cores) = cores.filter(|value| *value > 0) {
+                        let arch = cf_string_value(props, &CFString::from_str("ANEDevicePropertyTypeANEArchitectureTypeStr"))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let version = cf_number(props, "ANEDevicePropertyANEVersion")
+                            .map(|major| {
+                                let minor = cf_number(props, "ANEDevicePropertyANEMinorVersion").unwrap_or(0);
+                                format!("{major}.{minor}")
+                            });
+                        found = Some(AneIdentity {
+                            cores: cores as u32,
+                            arch,
+                            version,
+                        });
+                    }
+                }
+            }
+        }
+        let _ = unsafe { IOObjectRelease(entry) };
+    }
+    let _ = unsafe { IOObjectRelease(iterator) };
+    found
 }
 
 fn source_status(id: &str, label: &str, state: SourceState, detail: &str) -> SourceStatus {

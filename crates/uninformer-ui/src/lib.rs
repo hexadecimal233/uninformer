@@ -379,7 +379,7 @@ impl Default for UiSettings {
             collapsed: HashSet::new(),
             process_sort: Some("cpu".to_string()),
             process_sort_desc: true,
-            statistics_rail_width: 132.0,
+            statistics_rail_width: 260.0,
             one_graph_per_cpu: false,
             start_page: 0,
             refresh_ms: 1000,
@@ -568,7 +568,7 @@ fn load_settings() -> UiSettings {
                     .trim()
                     .parse::<f32>()
                     .unwrap_or(132.0)
-                    .clamp(110.0, 420.0)
+                    .clamp(200.0, 420.0)
             }
             "peek_visible" => settings.peek_visible = value.trim() == "true",
             "peek_height" => {
@@ -4620,7 +4620,7 @@ impl Shell {
                         .compact()
                         .on_click(cx.listener(|_this, _, _, cx| {
                             update_ui_settings(|settings| {
-                                settings.statistics_rail_width = 132.0;
+                                settings.statistics_rail_width = 260.0;
                                 settings.one_graph_per_cpu = false;
                             });
                             cx.notify();
@@ -5066,6 +5066,169 @@ fn chart_palette(dark: bool) -> ChartPalette {
             net_tx: chart_color(0x6d28d9),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleKind {
+    Cpu,
+    Memory,
+    Gpu,
+    Npu,
+    Disk,
+    Network,
+    Power,
+    Thermal,
+    Battery,
+    Io,
+    Other,
+}
+
+fn module_kind(id: &str) -> ModuleKind {
+    if id == "cpu" {
+        ModuleKind::Cpu
+    } else if id == "memory" || id == "memory-composition" {
+        ModuleKind::Memory
+    } else if id.starts_with("gpu") {
+        ModuleKind::Gpu
+    } else if id.starts_with("npu") {
+        ModuleKind::Npu
+    } else if id.starts_with("disk") {
+        ModuleKind::Disk
+    } else if id.starts_with("net") || id == "network" {
+        ModuleKind::Network
+    } else if id == "power" {
+        ModuleKind::Power
+    } else if id == "thermals" {
+        ModuleKind::Thermal
+    } else if id == "battery" {
+        ModuleKind::Battery
+    } else if id == "io" {
+        ModuleKind::Io
+    } else {
+        ModuleKind::Other
+    }
+}
+
+fn module_icon(kind: ModuleKind) -> IconName {
+    match kind {
+        ModuleKind::Cpu => IconName::Cpu,
+        ModuleKind::Memory => IconName::MemoryStick,
+        ModuleKind::Gpu => IconName::Gpu,
+        ModuleKind::Npu => IconName::BrainCircuit,
+        ModuleKind::Disk => IconName::HardDrive,
+        ModuleKind::Network => IconName::Network,
+        ModuleKind::Power => IconName::Power,
+        ModuleKind::Thermal => IconName::Fan,
+        ModuleKind::Battery => IconName::Battery,
+        ModuleKind::Io => IconName::Activity,
+        ModuleKind::Other => IconName::Gauge,
+    }
+}
+
+fn module_color(kind: ModuleKind) -> Hsla {
+    let hex = match kind {
+        ModuleKind::Cpu => 0x22c55e,
+        ModuleKind::Memory => 0xc084fc,
+        ModuleKind::Gpu => 0x60a5fa,
+        ModuleKind::Npu => 0xfb923c,
+        ModuleKind::Disk => 0x2dd4bf,
+        ModuleKind::Network => 0x3b82f6,
+        ModuleKind::Power => 0xfacc15,
+        ModuleKind::Thermal => 0xf87171,
+        ModuleKind::Battery => 0x4ade80,
+        ModuleKind::Io => 0x38bdf8,
+        ModuleKind::Other => 0x94a3b8,
+    };
+    gpui_kit::rgb(hex).into()
+}
+
+fn module_value(item: &StatsItem) -> (String, f32) {
+    let last: f32 = item
+        .series
+        .iter()
+        .filter_map(|series| series.values.last().copied())
+        .sum();
+    let observed = item
+        .series
+        .iter()
+        .flat_map(|series| series.values.iter().copied())
+        .fold(0.0f32, f32::max)
+        .max(1.0);
+    let value = if item.percent {
+        format!("{:.1}%", last.clamp(0.0, 100.0))
+    } else if item.suffix.contains("B/s") {
+        format_rate(last as f64)
+    } else if item.suffix.contains('%') {
+        format!("{last:.1}%")
+    } else {
+        item.subtitle
+            .split('·')
+            .next()
+            .unwrap_or(&item.subtitle)
+            .trim()
+            .to_string()
+    };
+    let progress = if item.percent {
+        (last / 100.0).clamp(0.0, 1.0)
+    } else {
+        (last / observed).clamp(0.0, 1.0)
+    };
+    (value, progress)
+}
+
+fn mini_sparkline(series: &[ChartSeries], color: Hsla) -> AnyElement {
+    let values: Vec<f32> = series
+        .first()
+        .map(|series| series.values.iter().rev().take(60).rev().copied().collect())
+        .unwrap_or_default();
+    let max = values.iter().copied().fold(1.0f32, f32::max).max(1.0);
+    div()
+        .w(px(58.0))
+        .h(px(20.0))
+        .flex_shrink_0()
+        .child(canvas(
+            move |bounds, _window, _cx| (bounds, values.clone(), max),
+            move |_, (bounds, values, max), window, _cx| {
+                if values.len() < 2 {
+                    return;
+                }
+                let left = bounds.origin.x.as_f32();
+                let top = bounds.origin.y.as_f32();
+                let width = bounds.size.width.as_f32().max(1.0);
+                let height = bounds.size.height.as_f32().max(1.0);
+                let mut line = PathBuilder::stroke(px(1.0));
+                let mut fill = PathBuilder::fill();
+                let mut started = false;
+                for (index, value) in values.iter().enumerate() {
+                    let x = left + index as f32 / (values.len() - 1) as f32 * width;
+                    let y = top + height - (value.clamp(0.0, max) / max) * (height - 1.0) - 0.5;
+                    if started {
+                        line.line_to(point(px(x), px(y)));
+                    } else {
+                        line.move_to(point(px(x), px(y)));
+                        fill.move_to(point(px(x), px(top + height)));
+                        started = true;
+                    }
+                    fill.line_to(point(px(x), px(y)));
+                }
+                fill.line_to(point(px(left + width), px(top + height)));
+                fill.close();
+                if let Ok(path) = fill.build() {
+                    let _ = window.paint_path(
+                        path,
+                        linear_gradient(
+                            0.0,
+                            linear_color_stop(color.opacity(0.30), 0.0),
+                            linear_color_stop(color, 1.0),
+                        ),
+                    );
+                }
+                if let Ok(path) = line.build() {
+                    let _ = window.paint_path(path, color);
+                }
+            },
+        ))
+        .into_any_element()
 }
 
 fn slice_last(values: &[f32], seconds: u64) -> Vec<f32> {
@@ -6683,32 +6846,50 @@ impl MonitorView {
             let selected = item.id == active.id;
             let focused = index == self.focus_index;
             let id = item.id.clone();
-            let graph = rail_graph(&item.series, selected, theme);
+            let kind = module_kind(&item.id);
+            let icon_color = module_color(kind);
+            let spark = mini_sparkline(&item.series, icon_color);
+            let selected_bg = gpui_kit::rgb(0x2563eb);
             let row = div()
                 .id(ElementId::Name(format!("rail-{}", item.id).into()))
-                .h(px(72.0))
+                .h(px(58.0))
                 .flex()
                 .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
                 .flex_shrink_0()
                 .relative()
                 .overflow_hidden()
-                .border_b_1()
-                .border_color(theme.border)
-                .when(selected, |this| {
-                    this.bg(theme.foreground.opacity(0.16))
-                        .border_1()
-                        .border_color(theme.foreground.opacity(0.55))
-                })
+                .rounded(px(4.0))
+                .when(selected, |this| this.bg(selected_bg).text_color(gpui_kit::white()))
                 .when(focused && !selected, |this| {
                     this.bg(theme.accent.opacity(0.12))
                         .border_1()
                         .border_color(theme.accent)
                 })
-                .child(div().w(px(48.0)).h_full().child(graph))
+                .child(
+                    div()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .flex_shrink_0()
+                        .rounded(px(7.0))
+                        .bg(icon_color.opacity(if selected { 1.0 } else { 0.18 }))
+                        .border_1()
+                        .border_color(icon_color.opacity(0.65))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(module_icon(kind))
+                                .size(px(17.0))
+                                .text_color(if selected { gpui_kit::white() } else { icon_color }),
+                        ),
+                )
                 .child(
                     div()
                         .flex_1()
-                        .p_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
                         .justify_center()
@@ -6716,39 +6897,23 @@ impl MonitorView {
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(theme.foreground)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(!selected, |this| this.text_color(theme.foreground))
+                                .when(selected, |this| this.text_color(gpui_kit::white()))
                                 .whitespace_nowrap()
                                 .child(short_rail_title(&item.title)),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(theme.muted_foreground)
+                                .text_size(px(10.0))
+                                .when(selected, |this| this.text_color(gpui_kit::white().opacity(0.85)))
+                                .when(!selected, |this| this.text_color(theme.muted_foreground))
                                 .whitespace_nowrap()
-                                .child(short_subtitle(item)),
+                                .overflow_hidden()
+                                .child(short_rail_subtitle(item)),
                         ),
                 )
-                .when(selected, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(0.0))
-                            .bottom(px(0.0))
-                            .w(px(6.0))
-                            .bg(theme.foreground),
-                    )
-                })
+                .child(spark)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.focus_index = index;
                     this.enter_section(id.clone(), cx);
@@ -6868,48 +7033,165 @@ impl MonitorView {
                 active.stacked,
             )
         };
+        let entries: Vec<(String, String)> = active.details.clone();
+        let per_column = entries.len().div_ceil(3).max(1);
         let mut details = div()
             .id("stats-details")
             .flex()
-            .flex_col()
-            .gap_1()
+            .flex_row()
+            .gap_4()
             .p_2()
             .flex_1()
             .min_h(px(120.0))
             .overflow_y_scroll()
             .border_t_1()
             .border_color(theme.border);
-        for (label, value) in &active.details {
-            details = details.child(
+        for chunk in entries.chunks(per_column) {
+            let mut column = div().flex_1().min_w(px(0.0)).flex().flex_col();
+            for (label, value) in chunk {
+                column = column.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_h(px(20.0))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .w(px(104.0))
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(theme.muted_foreground)
+                                .whitespace_nowrap()
+                                .child(label.clone()),
+                        )
+                        .child({
+                            let (text, tip) = match value.split_once('\u{1}') {
+                                Some((text, tip)) => (text.to_string(), Some(tip.to_string())),
+                                None => (value.clone(), None),
+                            };
+                            let cell = div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(ui_font_size()))
+                                .child(text);
+                            match tip {
+                                Some(tip) => cell
+                                    .id(ElementId::Name(format!("detail-tip-{}", label).into()))
+                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                    .into_any_element(),
+                                None => cell.into_any_element(),
+                            }
+                        }),
+                );
+            }
+            details = details.child(column);
+        }
+        let kind = module_kind(&active.id);
+        let icon_color = module_color(kind);
+        let (big_value, progress) = module_value(&active);
+        let header = div()
+            .h(px(64.0))
+            .flex_shrink_0()
+            .px_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .w(px(38.0))
+                    .h(px(38.0))
+                    .rounded(px(8.0))
+                    .bg(icon_color.opacity(0.18))
+                    .border_1()
+                    .border_color(icon_color.opacity(0.6))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(module_icon(kind)).size(px(21.0)).text_color(icon_color)),
+            )
+            .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .min_h(px(22.0))
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .flex_col()
+                    .min_w(px(0.0))
                     .child(
                         div()
-                            .w(px(150.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.muted_foreground)
-                            .child(label.clone()),
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(active.title.clone()),
                     )
-                    .child({
-                        let (text, tip) = match value.split_once('\u{1}') {
-                            Some((text, tip)) => (text.to_string(), Some(tip.to_string())),
-                            None => (value.clone(), None),
-                        };
-                        let cell = div().flex_1().text_size(px(ui_font_size())).child(text);
-                        match tip {
-                            Some(tip) => cell
-                                .id(ElementId::Name(format!("detail-tip-{}", label).into()))
-                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                .into_any_element(),
-                            None => cell.into_any_element(),
-                        }
-                    }),
-            );
-        }
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(short_rail_subtitle(&active)),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(23.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(big_value),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(theme.border)
+                            .child(
+                                div()
+                                    .w(px(180.0 * progress))
+                                    .h_full()
+                                    .rounded(px(2.0))
+                                    .bg(icon_color),
+                            ),
+                    ),
+            )
+            .when(cpu_section, |this| {
+                this.child(
+                    div()
+                        .id("cores-expanded-pill")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(12.0))
+                        .border_1()
+                        .border_color(if one_graph { theme.accent } else { theme.border })
+                        .when(one_graph, |this| this.bg(theme.accent.opacity(0.22)))
+                        .text_size(px(11.0))
+                        .child(Icon::new(if one_graph {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        }).size(px(12.0)))
+                        .child("Cores expanded")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.one_graph_per_cpu = !this.one_graph_per_cpu;
+                            update_ui_settings(|settings| {
+                                settings.one_graph_per_cpu = this.one_graph_per_cpu;
+                            });
+                            cx.notify();
+                        })),
+                )
+            });
         let splitter = div()
             .id("monitor-rail-splitter")
             .w(px(5.0))
@@ -6939,7 +7221,7 @@ impl MonitorView {
                     }
                     let width = event.event.position.x.as_f32()
                         - event.bounds.origin.x.as_f32();
-                    this.rail_width = width.clamp(110.0, 420.0);
+                    this.rail_width = width.clamp(200.0, 420.0);
                     cx.notify();
                 },
             ))
@@ -6959,6 +7241,7 @@ impl MonitorView {
                     .flex_col()
                     .p_2()
                     .gap_2()
+                    .child(header)
                     .child(chart)
                     .when(cpu_section && !one_graph, |this| {
                         this.child(per_core_strip(
@@ -6967,58 +7250,7 @@ impl MonitorView {
                             cx,
                         ))
                     })
-                    .child(details)
-                    .when(cpu_section, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .pt_1()
-                                .child(
-                                    div()
-                                        .id("one-graph-per-cpu")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .child(
-                                            div()
-                                                .w(px(14.0))
-                                                .h(px(14.0))
-                                                .rounded(px(2.0))
-                                                .border_1()
-                                                .border_color(if one_graph {
-                                                    theme.accent
-                                                } else {
-                                                    theme.muted_foreground
-                                                })
-                                                .when(one_graph, |this| this.bg(theme.accent))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(if one_graph {
-                                                    Icon::new(IconName::Check)
-                                                        .size(px(10.0))
-                                                        .text_color(theme.background)
-                                                        .into_any_element()
-                                                } else {
-                                                    div().into_any_element()
-                                                }),
-                                        )
-                                        .child("Show one graph per CPU")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.one_graph_per_cpu = !this.one_graph_per_cpu;
-                                            update_ui_settings(|settings| {
-                                                settings.one_graph_per_cpu = this.one_graph_per_cpu;
-                                            });
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    }),
+                    .child(details),
             );
         row.into_any_element()
     }
@@ -7221,6 +7453,56 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             unavailable: None,
         });
     }
+    if let Some(npu) = &sample.npu {
+        items.push(StatsItem {
+            id: "npu".to_string(),
+            title: "NPU".to_string(),
+            subtitle: format!(
+                "{} · {} cores",
+                npu.name,
+                npu.cores.map(|cores| cores.to_string()).unwrap_or_else(|| "?".into())
+            ),
+            series: Vec::new(),
+            percent: false,
+            suffix: "",
+            stacked: false,
+            details: vec![
+                ("Model".into(), npu.name.clone()),
+                (
+                    "Cores".into(),
+                    npu.cores.map(|cores| cores.to_string()).unwrap_or_else(|| "Unknown".into()),
+                ),
+                (
+                    "Architecture".into(),
+                    npu.arch.clone().unwrap_or_else(|| "Unknown".into()),
+                ),
+                (
+                    "Utilization".into(),
+                    match npu.utilization_percent.value() {
+                        Some(value) => format!("{value:.1}%"),
+                        None => format!(
+                            "Unavailable\u{1}{}",
+                            npu.utilization_percent.reason().unwrap_or("No NPU utilization counter")
+                        ),
+                    },
+                ),
+                (
+                    "Power".into(),
+                    match npu.power_watts.value() {
+                        Some(value) => format!("{value:.2} W"),
+                        None => format!(
+                            "Unavailable\u{1}{}",
+                            npu.power_watts.reason().unwrap_or("No NPU power counter")
+                        ),
+                    },
+                ),
+                ("Memory".into(), "Unavailable\u{1}No per-NPU memory counter".into()),
+                ("Temperature".into(), "Unavailable\u{1}No NPU temperature sensor".into()),
+                ("Driver".into(), "Apple Neural Engine (ioreport/SMC source)".into()),
+            ],
+            unavailable: None,
+        });
+    }
     let disks = view.stores.disks.load_full();
     let disk_read = history_slice(&history.disk_read, range);
     let disk_write = history_slice(&history.disk_write, range);
@@ -7288,10 +7570,54 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             }
         }
     }
+    let net_rx = history_slice(&history.net_rx, range);
+    let net_tx = history_slice(&history.net_tx, range);
+    let mut net_details: Vec<(String, String)> = network
+        .interfaces
+        .iter()
+        .map(|interface| {
+            (
+                format!("{}{}", interface.name, if interface.loopback { " (loopback)" } else { "" }),
+                format!(
+                    "{} · ↓ {} · ↑ {}",
+                    if interface.up { "up" } else { "down" },
+                    format_rate(interface.rx_bps),
+                    format_rate(interface.tx_bps)
+                ),
+            )
+        })
+        .collect();
+    net_details.push((
+        "Aggregate".into(),
+        format!(
+            "↓ {} · ↑ {}",
+            format_rate(history.net_rx.last().copied().unwrap_or(0.0) as f64),
+            format_rate(history.net_tx.last().copied().unwrap_or(0.0) as f64)
+        ),
+    ));
+    items.push(StatsItem {
+        id: "network".to_string(),
+        title: "Network".to_string(),
+        subtitle: format!(
+            "↓ {} · ↑ {} · {} interfaces",
+            format_rate(history.net_rx.last().copied().unwrap_or(0.0) as f64),
+            format_rate(history.net_tx.last().copied().unwrap_or(0.0) as f64),
+            network.interfaces.iter().filter(|interface| !interface.loopback).count()
+        ),
+        series: vec![
+            ChartSeries { name: "Receive".into(), values: net_rx, color: palette.net_rx },
+            ChartSeries { name: "Send".into(), values: net_tx, color: palette.net_tx },
+        ],
+        percent: false,
+        suffix: " B/s",
+        stacked: true,
+        details: net_details,
+        unavailable: None,
+    });
     let sensors = view.stores.sensors.load_full();
     items.push(StatsItem {
-        id: "sensors".to_string(),
-        title: "Sensors".to_string(),
+        id: "thermals".to_string(),
+        title: "Thermals".to_string(),
         subtitle: format!("{} sensors", sensors.sensors.len()),
         series: Vec::new(),
         percent: false,
@@ -7310,6 +7636,23 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             .collect(),
         unavailable: None,
     });
+    if let Some(percent) = sample.battery_percent {
+        items.push(StatsItem {
+            id: "battery".to_string(),
+            title: "Battery".to_string(),
+            subtitle: format!("{percent}% · {}", if sample.battery_charging.unwrap_or(false) { "charging" } else { "discharging" }),
+            series: Vec::new(),
+            percent: true,
+            suffix: "%",
+            stacked: false,
+            details: vec![
+                ("Charge".into(), format!("{percent}%")),
+                ("State".into(), if sample.battery_charging.unwrap_or(false) { "Charging" } else { "On battery" }.into()),
+                ("Power".into(), sample.system_power_watts.map(|watts| format!("{watts:.1} W")).unwrap_or_else(|| "Unavailable".into())),
+            ],
+            unavailable: None,
+        });
+    }
     items.push(StatsItem {
         id: "power".to_string(),
         title: "Power".to_string(),
@@ -7416,6 +7759,17 @@ impl Render for MonitorView {
                     theme,
                 ))
             })
+    }
+}
+
+fn short_rail_subtitle(item: &StatsItem) -> String {
+    let value = item.subtitle.replace('\n', " ");
+    let mut chars = value.chars();
+    let short: String = chars.by_ref().take(26).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
     }
 }
 

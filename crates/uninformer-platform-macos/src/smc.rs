@@ -1,0 +1,424 @@
+//! Read-only AppleSMC user-client access.
+//!
+//! The `AppleSMC` match on Apple Silicon resolves to `AppleSMCKeysEndpoint`
+//! and opens without privilege. Writes are deliberately not exposed here; the
+//! privileged helper owns those.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use objc2_core_foundation::CFRetained;
+use objc2_io_kit::{
+    IOConnectCallStructMethod, IOServiceClose, IOServiceGetMatchingService, IOServiceMatching,
+    IOServiceOpen, io_connect_t, io_object_t, kIOMainPortDefault,
+};
+
+use objc2_core_foundation::CFDictionary;
+
+const KERNEL_INDEX_SMC: u32 = 2;
+const SMC_CMD_READ_BYTES: u8 = 5;
+const SMC_CMD_READ_INDEX: u8 = 8;
+const SMC_CMD_READ_KEYINFO: u8 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcVersion {
+    major: u8,
+    minor: u8,
+    build: u8,
+    reserved: u8,
+    release: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcLimit {
+    version: u16,
+    length: u16,
+    cpu: u32,
+    gpu: u32,
+    mem: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcKeyInfoData {
+    data_size: u32,
+    data_type: u32,
+    data_attributes: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SmcParam {
+    key: u32,
+    version: SmcVersion,
+    limit: SmcLimit,
+    key_info: SmcKeyInfoData,
+    result: u8,
+    status: u8,
+    selector: u8,
+    data32: u32,
+    bytes: [u8; 32],
+}
+
+impl Default for SmcParam {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            version: SmcVersion::default(),
+            limit: SmcLimit::default(),
+            key_info: SmcKeyInfoData::default(),
+            result: 0,
+            status: 0,
+            selector: 0,
+            data32: 0,
+            bytes: [0; 32],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<SmcParam>() == 80);
+const _: () = assert!(std::mem::size_of::<SmcKeyInfoData>() == 12);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyMeta {
+    pub key: String,
+    pub data_type: String,
+    pub data_size: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawReading {
+    pub meta: KeyMeta,
+    pub bytes: Vec<u8>,
+}
+
+impl RawReading {
+    pub fn number(&self) -> Result<f64, String> {
+        decode_number(&self.meta.data_type, &self.bytes)
+    }
+}
+
+pub struct Smc {
+    conn: io_connect_t,
+    keys: Option<Vec<String>>,
+    meta: HashMap<String, KeyMeta>,
+}
+
+impl Smc {
+    pub fn open() -> Result<Self, String> {
+        let matching = unsafe { IOServiceMatching(c"AppleSMC".as_ptr()) };
+        let Some(matching) = matching else {
+            return Err("IOServiceMatching(AppleSMC) returned NULL".to_string());
+        };
+        let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
+        let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
+        let service: io_object_t =
+            unsafe { IOServiceGetMatchingService(kIOMainPortDefault, Some(matching)) };
+        if service == 0 {
+            return Err("AppleSMC service is not present".to_string());
+        }
+        let mut conn: io_connect_t = 0;
+        let kr = unsafe {
+            IOServiceOpen(
+                service,
+                super::mach_task_self(),
+                0,
+                &mut conn,
+            )
+        };
+        // IOServiceGetMatchingService returns a reference the caller owns.
+        let _ = unsafe { objc2_io_kit::IOObjectRelease(service) };
+        if kr != 0 || conn == 0 {
+            return Err(format!("IOServiceOpen(AppleSMC) failed: 0x{kr:x}"));
+        }
+        Ok(Self {
+            conn,
+            keys: None,
+            meta: HashMap::new(),
+        })
+    }
+
+    fn call(&self, input: &SmcParam) -> Result<SmcParam, String> {
+        let mut output = SmcParam::default();
+        let mut output_size = std::mem::size_of::<SmcParam>();
+        let kr = unsafe {
+            IOConnectCallStructMethod(
+                self.conn,
+                KERNEL_INDEX_SMC,
+                input as *const SmcParam as *const c_void,
+                std::mem::size_of::<SmcParam>(),
+                &mut output as *mut SmcParam as *mut c_void,
+                &mut output_size,
+            )
+        };
+        if kr != 0 {
+            return Err(format!("IOConnectCallStructMethod failed: 0x{kr:x}"));
+        }
+        if output.result == 132 {
+            return Err("SMC key not found".to_string());
+        }
+        if output.result != 0 {
+            return Err(format!("SMC result {}", output.result));
+        }
+        Ok(output)
+    }
+
+    pub fn key_meta(&mut self, key: &str) -> Result<KeyMeta, String> {
+        if let Some(meta) = self.meta.get(key) {
+            return Ok(meta.clone());
+        }
+        let mut input = SmcParam::default();
+        input.key = key_code(key)?;
+        input.selector = SMC_CMD_READ_KEYINFO;
+        let output = self.call(&input)?;
+        let meta = KeyMeta {
+            key: key.to_string(),
+            data_type: type_name(output.key_info.data_type),
+            data_size: output.key_info.data_size.min(32) as u8,
+        };
+        self.meta.insert(key.to_string(), meta.clone());
+        Ok(meta)
+    }
+
+    pub fn read(&mut self, key: &str) -> Result<RawReading, String> {
+        if key.len() != 4 {
+            return Err("SMC key must be four ASCII bytes".to_string());
+        }
+        let meta = self.key_meta(key)?;
+        if meta.data_size == 0 {
+            return Err("SMC key has zero data size".to_string());
+        }
+        let mut input = SmcParam::default();
+        input.key = key_code(key)?;
+        input.key_info = SmcKeyInfoData {
+            data_size: meta.data_size as u32,
+            data_type: fourcc(&meta.data_type),
+            data_attributes: 0,
+        };
+        input.selector = SMC_CMD_READ_BYTES;
+        let output = self.call(&input)?;
+        let len = meta.data_size as usize;
+        Ok(RawReading {
+            meta,
+            bytes: output.bytes[..len].to_vec(),
+        })
+    }
+
+    pub fn read_number(&mut self, key: &str) -> Result<f64, String> {
+        self.read(key)?.number()
+    }
+
+    pub fn keys(&mut self) -> Result<&[String], String> {
+        if self.keys.is_none() {
+            let count = self.read_number("#KEY")? as u32;
+            if count == 0 || count > 16_384 {
+                return Err(format!("#KEY returned an implausible count {count}"));
+            }
+            let mut keys = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let mut input = SmcParam::default();
+                input.selector = SMC_CMD_READ_INDEX;
+                input.data32 = index;
+                if let Ok(output) = self.call(&input) {
+                    let key = fourcc_string(output.key);
+                    if key.len() == 4 && key.bytes().all(|b| b.is_ascii_graphic()) {
+                        keys.push(key);
+                    }
+                }
+            }
+            self.keys = Some(keys);
+        }
+        Ok(self.keys.as_deref().unwrap_or(&[]))
+    }
+}
+
+impl Drop for Smc {
+    fn drop(&mut self) {
+        if self.conn != 0 {
+            let _ = unsafe { IOServiceClose(self.conn) };
+        }
+    }
+}
+
+fn fourcc(key: &str) -> u32 {
+    let b = key.as_bytes();
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn fourcc_string(value: u32) -> String {
+    let bytes = value.to_be_bytes();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+fn type_name(value: u32) -> String {
+    fourcc_string(value)
+}
+
+fn key_code(key: &str) -> Result<u32, String> {
+    let bytes = key.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(|b| b.is_ascii()) {
+        return Err("SMC key must be exactly four ASCII bytes".to_string());
+    }
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Decode the numeric SMC types seen on Apple Silicon and Intel Macs.
+///
+/// `{fds` is a non-scalar fan descriptor; callers must present its raw bytes
+/// rather than a number.
+pub fn decode_number(type_name: &str, bytes: &[u8]) -> Result<f64, String> {
+    let need = |n: usize| {
+        if bytes.len() < n {
+            Err(format!(
+                "SMC type {type_name:?} needs {n} bytes, got {}",
+                bytes.len()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let value = match type_name {
+        "flt " => {
+            need(4)?;
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        "sp78" | "fp88" => {
+            need(2)?;
+            i16::from_be_bytes([bytes[0], bytes[1]]) as f64 / 256.0
+        }
+        "fpe2" => {
+            need(2)?;
+            u16::from_be_bytes([bytes[0], bytes[1]]) as f64 / 4.0
+        }
+        "ioft" => {
+            need(8)?;
+            let raw = u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            raw as f64 / 65_536.0
+        }
+        "ui8 " => {
+            need(1)?;
+            bytes[0] as f64
+        }
+        "si8 " => {
+            need(1)?;
+            (bytes[0] as i8) as f64
+        }
+        "ui16" => {
+            need(2)?;
+            u16::from_be_bytes([bytes[0], bytes[1]]) as f64
+        }
+        "si16" => {
+            need(2)?;
+            i16::from_be_bytes([bytes[0], bytes[1]]) as f64
+        }
+        "ui32" => {
+            need(4)?;
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        "si32" => {
+            need(4)?;
+            i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        "{fds" => {
+            need(16)?;
+            return Err("SMC type {fds is a fan descriptor, not a scalar".to_string());
+        }
+        other => return Err(format!("Unsupported SMC type {other:?}")),
+    };
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("SMC value is not finite".to_string())
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn printable_descriptor(bytes: &[u8]) -> String {
+    let text: String = bytes
+        .iter()
+        .map(|b| {
+            if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    format!("{} (hex {})", text.trim(), hex(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smc_param_matches_kernel_abi() {
+        assert_eq!(std::mem::size_of::<SmcParam>(), 80);
+        assert_eq!(std::mem::size_of::<SmcKeyInfoData>(), 12);
+    }
+
+    #[test]
+    fn decodes_sp78() {
+        assert_eq!(decode_number("sp78", &[0x4e, 0xd0]).unwrap(), 78.8125);
+        assert_eq!(decode_number("sp78", &[0xfb, 0x00]).unwrap(), -5.0);
+    }
+
+    #[test]
+    fn decodes_fp88_and_fpe2() {
+        assert_eq!(decode_number("fp88", &[0x4e, 0xd0]).unwrap(), 78.8125);
+        assert_eq!(decode_number("fpe2", &[0x0f, 0xa0]).unwrap(), 1000.0);
+    }
+
+    #[test]
+    fn decodes_flt_little_endian() {
+        let bytes = 78.969_f32.to_le_bytes();
+        assert!((decode_number("flt ", &bytes).unwrap() - 78.969).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decodes_integers() {
+        assert_eq!(decode_number("ui8 ", &[42]).unwrap(), 42.0);
+        assert_eq!(decode_number("si8 ", &[0xff]).unwrap(), -1.0);
+        assert_eq!(decode_number("ui16", &[0x09, 0xc4]).unwrap(), 2500.0);
+        assert_eq!(decode_number("si16", &[0xff, 0xff]).unwrap(), -1.0);
+        assert_eq!(decode_number("ui32", &[0x00, 0x00, 0x09, 0xc4]).unwrap(), 2500.0);
+        assert_eq!(decode_number("si32", &[0xff, 0xff, 0xff, 0xff]).unwrap(), -1.0);
+        assert_eq!(
+            decode_number("ioft", &[0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]).unwrap(),
+            1.0
+        );
+    }
+
+    #[test]
+    fn fan_descriptor_is_not_a_number() {
+        let bytes = [b'F', b'a', b'n', b'0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(decode_number("{fds", &bytes).is_err());
+        assert_eq!(printable_descriptor(&bytes), "Fan0 (hex 46616e30000000000000000000000000)");
+    }
+
+    #[test]
+    fn rejects_short_and_unknown() {
+        assert!(decode_number("sp78", &[0x4e]).is_err());
+        assert!(decode_number("ui32", &[0, 0, 0]).is_err());
+        assert!(decode_number("zzzz", &[0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires live AppleSMC access"]
+    fn live_reads_key_count_and_temperature() {
+        let mut smc = Smc::open().expect("AppleSMC should open");
+        let keys = smc.keys().expect("keys").to_vec();
+        assert!(keys.len() > 100, "expected a real key inventory");
+        assert!(keys.iter().any(|key| key.starts_with('T')));
+        let reading = smc.read("Tp01").expect("Tp01 should read");
+        let value = reading.number().expect("Tp01 should decode");
+        assert!((0.0..=130.0).contains(&value), "Tp01 out of range: {value}");
+    }
+}

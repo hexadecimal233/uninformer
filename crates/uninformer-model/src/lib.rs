@@ -302,6 +302,35 @@ pub struct SystemSample {
     pub gpu_mem_total: Option<u64>,
     pub battery_percent: Option<u8>,
     pub battery_charging: Option<bool>,
+    /// System power reported by SMC `PSTR` (watts), when present.
+    pub system_power_watts: Option<f32>,
+    /// Apple Neural Engine identity and measured power. Utilization is only
+    /// present when the platform exposes a real counter.
+    pub npu: Option<NpuRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NpuRecord {
+    pub name: String,
+    pub vendor: String,
+    pub cores: Option<u32>,
+    pub arch: Option<String>,
+    pub utilization_percent: FieldState<f32>,
+    pub power_watts: FieldState<f32>,
+    pub memory_bytes: FieldState<u64>,
+    pub temperature_c: FieldState<f32>,
+    pub driver: FieldState<String>,
+    pub version: FieldState<String>,
+    pub sources: Vec<SourceStatus>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NpuSnapshot {
+    pub generation: u64,
+    pub sampled_at: Option<Instant>,
+    pub devices: Vec<NpuRecord>,
+    pub sources: Vec<SourceStatus>,
+    pub unavailable: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -402,13 +431,22 @@ pub struct NetworkFlow {
 #[derive(Clone, Debug)]
 pub struct NetworkInterface {
     pub name: String,
+    pub kind: String,
     pub addresses: Vec<String>,
+    pub mac: FieldState<String>,
+    pub mtu: u32,
+    pub link_speed_mbps: Option<u32>,
+    pub media: FieldState<String>,
     pub up: bool,
     pub loopback: bool,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+    pub drops: u64,
+    pub collisions: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -493,6 +531,10 @@ pub struct DiskRecord {
     pub read_bps: FieldState<f64>,
     pub write_bps: FieldState<f64>,
     pub model: FieldState<String>,
+    pub media: FieldState<String>,
+    pub interconnect: FieldState<String>,
+    pub internal: Option<bool>,
+    pub removable: Option<bool>,
     pub smart: FieldState<String>,
 }
 
@@ -509,9 +551,15 @@ pub struct DiskSnapshot {
 pub struct GpuRecord {
     pub name: String,
     pub adapter: String,
+    pub cores: Option<u32>,
     pub utilization_percent: FieldState<f32>,
+    pub renderer_percent: FieldState<f32>,
+    pub tiler_percent: FieldState<f32>,
     pub memory_used: FieldState<u64>,
+    pub memory_allocated: FieldState<u64>,
     pub memory_total: FieldState<u64>,
+    pub power_watts: FieldState<f32>,
+    pub temperature_c: FieldState<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -526,9 +574,16 @@ pub struct GpuSnapshot {
 #[derive(Clone, Debug)]
 pub struct SensorRecord {
     pub name: String,
+    /// Raw platform key (SMC key, IOReport channel), when one exists.
+    pub key: Option<String>,
+    pub category: String,
     pub value: FieldState<f64>,
     pub unit: String,
     pub source: String,
+    /// Session extrema for this sensor, maintained by the source.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub acquired_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
