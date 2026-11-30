@@ -1770,12 +1770,14 @@ impl Shell {
                 },
             );
             element = element
+                .child(div().w(px(30.0)).h(px(14.0)).flex_shrink_0().child(spark))
                 .child(
                     div()
+                        .flex_shrink_1()
+                        .min_w(px(0.0))
                         .text_size(px(12.0))
                         .child(cell.text.clone()),
-                )
-                .child(div().w(px(34.0)).h(px(14.0)).flex_shrink_0().child(spark));
+                );
             let _ = last;
         } else {
             let text = div()
@@ -2442,6 +2444,7 @@ fn build_process_page(shell: &Shell) -> PageData {
                         .spark_history
                         .get(&record.key)
                         .map(|values| values.iter().copied().collect());
+
                 }
             }
         }
