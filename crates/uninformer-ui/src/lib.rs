@@ -4800,7 +4800,7 @@ fn modal_panel(
                 .max_h(px(640.0))
                 .flex()
                 .flex_col()
-                .bg(theme.background)
+                .bg(theme.popover)
                 .text_color(theme.foreground)
                 .border_1()
                 .border_color(theme.border)
@@ -4817,6 +4817,7 @@ fn modal_panel(
                         .border_b_1()
                         .border_color(theme.border)
                         .text_size(px(12.0))
+                        .text_color(theme.foreground)
                         .child(title.to_string())
                         .child(div().flex_1())
                         .when(dismissible, |this| {
@@ -4842,6 +4843,7 @@ fn modal_panel(
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_y_scroll()
+                        .text_color(theme.foreground)
                         .child(content),
                 )
                 .child(
@@ -4855,6 +4857,7 @@ fn modal_panel(
                         .gap_2()
                         .border_t_1()
                         .border_color(theme.border)
+                        .text_color(theme.foreground)
                         .child(
                             Button::new("modal-cancel")
                                 .label(if dismissible { "Close" } else { "Cancel" })
@@ -6194,7 +6197,13 @@ fn module_subtitle(item: &StatsItem) -> String {
         ModuleKind::Memory => format!("{value} used"),
         ModuleKind::Gpu => format!("{value} utilized"),
         ModuleKind::Npu => item.subtitle.clone(),
-        ModuleKind::Disk => format!("{value} I/O"),
+        ModuleKind::Disk => {
+            if item.series.iter().any(|series| !series.values.is_empty()) {
+                format!("{value} read+write")
+            } else {
+                item.subtitle.clone()
+            }
+        }
         ModuleKind::Network => format!("{value} throughput"),
         ModuleKind::Battery => value,
         ModuleKind::Power => value,
@@ -6566,6 +6575,8 @@ struct MonitorView {
     one_graph_per_cpu: bool,
     gpu_history: HashMap<String, VecDeque<f32>>,
     npu_history: HashMap<String, VecDeque<f32>>,
+    sensor_history: HashMap<String, VecDeque<f32>>,
+    last_sensor_sample: Option<Instant>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
     disk_history: HashMap<String, VecDeque<(f32, f32)>>,
     last_gpu_sample: Option<Instant>,
@@ -6657,6 +6668,8 @@ impl MonitorView {
             one_graph_per_cpu: settings.one_graph_per_cpu,
             gpu_history: HashMap::new(),
             npu_history: HashMap::new(),
+            sensor_history: HashMap::new(),
+            last_sensor_sample: None,
             network_history: HashMap::new(),
             disk_history: HashMap::new(),
             last_gpu_sample: None,
@@ -7490,8 +7503,26 @@ fn history_slice(values: &[f32], range: u64) -> Vec<f32> {
     slice_last(values, range)
 }
 
+fn record_sensor_history(view: &mut MonitorView) {
+    let sensors = view.stores.sensors.load_full();
+    if sensors.sampled_at == view.last_sensor_sample || sensors.sampled_at.is_none() {
+        return;
+    }
+    view.last_sensor_sample = sensors.sampled_at;
+    for sensor in &sensors.sensors {
+        if let Some(value) = sensor.value.value().copied() {
+            let history = view.sensor_history.entry(sensor.name.clone()).or_default();
+            history.push_back(value as f32);
+            while history.len() > 3600 {
+                history.pop_front();
+            }
+        }
+    }
+}
+
 fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     record_device_history(view);
+    record_sensor_history(view);
     let range = view.charts.range;
     let system = view.stores.system.load_full();
     let history = view.stores.history.load_full();
@@ -7853,18 +7884,20 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         }
     }
     if thermal_series.is_empty() {
-        let max_len = history
-            .sensors
-            .values()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0);
+        let source: Vec<Vec<f32>> = if !history.sensors.is_empty() {
+            history.sensors.values().cloned().collect()
+        } else {
+            view.sensor_history
+                .values()
+                .map(|values| values.iter().copied().collect())
+                .collect()
+        };
+        let max_len = source.iter().map(Vec::len).max().unwrap_or(0);
         if max_len >= 2 {
             let mut combined = Vec::with_capacity(max_len);
             for index in 0..max_len {
-                let value = history
-                    .sensors
-                    .values()
+                let value = source
+                    .iter()
                     .filter_map(|values| values.get(index).copied())
                     .fold(f32::NEG_INFINITY, f32::max);
                 combined.push(if value.is_finite() { value } else { 0.0 });
@@ -7953,9 +7986,9 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         id: "power".to_string(),
         title: "Power".to_string(),
         subtitle: sample
-            .battery_percent
-            .map(|value| format!("{value}%"))
-            .unwrap_or_else(|| "No battery present".into()),
+            .system_power_watts
+            .map(|value| format!("{value:.1} W"))
+            .unwrap_or_else(|| "Power unavailable".into()),
         series: {
             let values = history_slice(&history.battery_power, range);
             if values.len() >= 2 {
