@@ -5209,7 +5209,7 @@ mod live_process_tests {
         let me = unsafe { libc::geteuid() };
         let mine = rows
             .iter()
-            .find(|row| row.key.pid == std::process::id())
+            .find(|row| row.key.pid == unsafe { libc::getpid() } as u32)
             .expect("the current process must be present");
         assert_eq!(mine.uid, me);
         assert!(
