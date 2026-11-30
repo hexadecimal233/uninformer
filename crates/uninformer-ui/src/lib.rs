@@ -1023,6 +1023,23 @@ impl Shell {
                     shell.open_details(row.key, cx);
                 }
             }
+            Some("pid-details") => {
+                if let Some(pid) = std::env::var("UNINFORMER_DETAIL_PID")
+                    .ok()
+                    .and_then(|value| value.parse::<u32>().ok())
+                {
+                    if let Some(row) = shell
+                        .stores
+                        .processes
+                        .load()
+                        .rows
+                        .iter()
+                        .find(|row| row.key.pid == pid)
+                    {
+                        shell.open_details(row.key, cx);
+                    }
+                }
+            }
             Some("settings") => {
                 shell.settings_open = true;
                 shell.settings_tab = std::env::var("UNINFORMER_SETTINGS_TAB")
@@ -1417,6 +1434,7 @@ impl Shell {
             .child(
                 Input::new(&self.input)
                     .small()
+                    .text_size(px(12.0))
                     .w(px(280.0))
                     .prefix(Icon::new(IconName::Search).size(px(15.0))),
             )
@@ -4425,7 +4443,7 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(Input::new(&self.column_search).small().flex_1())
+                    .child(Input::new(&self.column_search).small().text_size(px(12.0)).flex_1())
                     .child(reset),
             )
             .child(
@@ -6327,6 +6345,10 @@ struct DetailsView {
     range_open: bool,
     focus_handle: FocusHandle,
     window_active: bool,
+    cached_record: Option<ProcessRecord>,
+    cached_details: Option<uninformer_model::ProcessDetails>,
+    exited_at: Option<std::time::SystemTime>,
+    last_process_generation: u64,
     _activation_sub: Subscription,
     _task: Task<()>,
 }
@@ -6392,6 +6414,11 @@ impl DetailsView {
                         this.last_render_generation = generation;
                         dirty = true;
                     }
+                    let processes = this.stores.processes.load().generation;
+                    if processes != this.last_process_generation {
+                        this.last_process_generation = processes;
+                        dirty = true;
+                    }
                     if dirty && this.window_active {
                         cx.notify();
                     }
@@ -6414,9 +6441,18 @@ impl DetailsView {
                 window.focus(&this.focus_handle, cx);
             }
         });
+        let initial_record = stores.processes.load().find(key).cloned();
+        let initial_details = {
+            let details = stores.details.load_full();
+            (details.key == key && details.generation > 0).then(|| (*details).clone())
+        };
         Self {
             key,
             stores,
+            cached_record: initial_record,
+            cached_details: initial_details,
+            exited_at: None,
+            last_process_generation: 0,
             tab: 0,
             charts,
             cpu_history: Vec::new(),
@@ -6435,12 +6471,41 @@ impl DetailsView {
         }
     }
 
-    fn record(&self) -> Option<ProcessRecord> {
-        self.stores
+    fn record(&mut self) -> Option<ProcessRecord> {
+        let live = self
+            .stores
             .processes
             .load_full()
             .find(self.key)
             .cloned()
+            .map(|record| (record.key, record));
+        let was_exited = self.exited_at.is_some();
+        let had_live = live.is_some();
+        let record = uninformer_model::bound_process_snapshot(
+            self.key,
+            live,
+            self.cached_record.as_ref(),
+        );
+        if record.is_some() {
+            if had_live {
+                self.exited_at = None;
+            } else if !was_exited {
+                self.exited_at = Some(std::time::SystemTime::now());
+            }
+            self.cached_record = record.clone();
+        }
+        record
+    }
+
+    fn details_snapshot(&mut self) -> std::sync::Arc<uninformer_model::ProcessDetails> {
+        let live = self.stores.details.load_full();
+        if live.key == self.key && live.generation > 0 {
+            self.cached_details = Some((*live).clone());
+        }
+        match self.cached_details.clone() {
+            Some(details) => std::sync::Arc::new(details),
+            None => std::sync::Arc::new(uninformer_model::ProcessDetails::default()),
+        }
     }
 
     fn sample_history(&mut self, record: &ProcessRecord) {
@@ -6551,13 +6616,12 @@ impl Render for DetailsView {
                 .items_center()
                 .justify_center()
                 .bg(theme.background)
-                .text_color(theme.muted_foreground)
-                .child("Process exited")
+                .text_color(theme.foreground)
+                .child(format!("PID {} is no longer in the process table", self.key.pid))
                 .into_any_element();
         };
         self.sample_history(&record);
-        let details = self.stores.details.load_full();
-        let details_current = details.key == self.key && details.generation > 0;
+        let exited = self.exited_at.is_some();
         let mut tabs = div()
             .flex()
             .flex_row()
@@ -6587,15 +6651,26 @@ impl Render for DetailsView {
                     })),
             );
         }
-        let body = if details_current {
-            (DETAIL_TABS[self.tab].body)(self, cx)
-        } else {
-            section_message(
-                "Process details are unavailable for this process",
-                Tone::Warning,
-                cx,
-            )
-        };
+        let body = (DETAIL_TABS[self.tab].body)(self, cx);
+        let exited_banner = self.exited_at.map(|at| {
+            let seconds = at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            div()
+                .flex_shrink_0()
+                .px_3()
+                .py(px(3.0))
+                .bg(theme.warning.opacity(0.18))
+                .border_b_1()
+                .border_color(theme.warning)
+                .text_size(px(11.0))
+                .text_color(theme.foreground)
+                .child(format!(
+                    "Exited at {} — showing the last snapshot. Read-only; PID reuse will not switch this window.",
+                    format_epoch_short(seconds)
+                ))
+        });
         let header = div()
             .flex()
             .flex_row()
@@ -6783,6 +6858,7 @@ impl Render for DetailsView {
                 cx.notify();
             }))
             .child(header)
+            .when_some(exited_banner, |this, banner| this.child(banner))
             .child(tabs)
             .child(div().flex_1().min_h(px(0.0)).p_2().child(body))
             .child(summary_splitter)
@@ -6849,7 +6925,7 @@ fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
         return section_message("Process exited", Tone::Muted, cx);
     };
     let theme = cx.theme().colors;
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     let mut rows: Vec<(&'static str, String)> = vec![
         ("PID", record.key.pid.to_string()),
         ("Parent PID", record.ppid.to_string()),
@@ -7022,7 +7098,7 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
 }
 
 fn details_threads(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.threads {
         FieldState::Value(threads) => {
             let rows = threads
@@ -7051,7 +7127,7 @@ fn details_threads(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
 }
 
 fn details_modules(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.modules {
         FieldState::Value(modules) => {
             let rows = modules
@@ -7083,7 +7159,7 @@ fn details_modules(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
 }
 
 fn details_handles(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.handles {
         FieldState::Value(handles) => {
             let rows = handles
@@ -7112,7 +7188,7 @@ fn handle_row(handle: &HandleRecord) -> Vec<String> {
 }
 
 fn details_network(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.network {
         FieldState::Value(flows) => {
             let rows = flows
@@ -7147,7 +7223,7 @@ fn details_network(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
 }
 
 fn details_memory(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.memory {
         FieldState::Value(regions) => {
             let rows = regions
@@ -7178,7 +7254,7 @@ fn memory_row(region: &MemoryRegion) -> Vec<String> {
 }
 
 fn details_environment(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.environment {
         FieldState::Value(environment) => {
             let rows = environment
@@ -7198,7 +7274,7 @@ fn details_environment(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
 }
 
 fn details_security(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> AnyElement {
-    let details = view.stores.details.load_full();
+    let details = view.details_snapshot();
     match &details.security {
         FieldState::Value(signature) => {
             let theme = cx.theme().colors;
@@ -7345,6 +7421,7 @@ struct MonitorView {
     window_active: bool,
     _activation_sub: Subscription,
     last_render_generation: u64,
+    last_process_generation: u64,
     _task: Task<()>,
 }
 
@@ -7399,6 +7476,11 @@ impl MonitorView {
                     let generation = this.stores.details.load().generation;
                     if generation != this.last_render_generation {
                         this.last_render_generation = generation;
+                        dirty = true;
+                    }
+                    let processes = this.stores.processes.load().generation;
+                    if processes != this.last_process_generation {
+                        this.last_process_generation = processes;
                         dirty = true;
                     }
                     if dirty && this.window_active {
@@ -7467,6 +7549,7 @@ impl MonitorView {
             window_active: active,
             _activation_sub: activation_sub,
             last_render_generation: 0,
+            last_process_generation: 0,
             _task: task,
         }
     }
@@ -8127,7 +8210,7 @@ impl MonitorView {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(16.0))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(active.title.clone()),
                     )
@@ -8147,7 +8230,7 @@ impl MonitorView {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(23.0))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(big_value),
                     )
@@ -8283,7 +8366,7 @@ impl MonitorView {
                                         .flex_col()
                                         .child(
                                             div()
-                                                .text_size(px(14.0))
+                                                .text_size(px(12.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(device.name.clone()),
                                         )

@@ -434,6 +434,20 @@ pub fn last_times(times: impl IntoIterator<Item = Instant>, len: usize) -> Vec<I
     values
 }
 
+/// Bind a details window to its immutable `(pid, start)` key. A live record
+/// is used only when its key matches; otherwise the cached last snapshot is
+/// returned, including when the PID was reused with a different start time.
+pub fn bound_process_snapshot<T: Clone>(
+    key: ProcessKey,
+    live: Option<(ProcessKey, T)>,
+    cached: Option<&T>,
+) -> Option<T> {
+    match live {
+        Some((live_key, value)) if live_key == key => Some(value),
+        _ => cached.cloned(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ThreadRecord {
     pub id: u64,
@@ -974,6 +988,29 @@ pub fn format_time_secs(secs: u64) -> String {
         (secs % 3_600) / 60,
         secs % 60
     )
+}
+
+#[cfg(test)]
+mod details_snapshot_tests {
+    use super::{bound_process_snapshot, ProcessKey};
+
+    #[test]
+    fn removed_process_keeps_cached_snapshot() {
+        let key = ProcessKey { pid: 7, start: 100 };
+        let cached = "old".to_string();
+        let value = bound_process_snapshot::<String>(key, None, Some(&cached));
+        assert_eq!(value.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn reused_pid_with_new_start_keeps_old_snapshot() {
+        let key = ProcessKey { pid: 7, start: 100 };
+        let reused = ProcessKey { pid: 7, start: 200 };
+        let cached = "old".to_string();
+        let live = (reused, "new".to_string());
+        let value = bound_process_snapshot(key, Some(live), Some(&cached));
+        assert_eq!(value.as_deref(), Some("old"));
+    }
 }
 
 #[cfg(test)]
