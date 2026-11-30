@@ -6479,6 +6479,8 @@ impl DetailsView {
         let mut charts = ChartState::new(settings.details_range);
         charts.hidden = settings.hidden_series.clone();
         let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        window.activate_window();
         let active = window.is_window_active();
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
@@ -6725,30 +6727,44 @@ impl Render for DetailsView {
                     format_epoch_short(seconds)
                 ))
         });
+        let header_state = if self.exited_at.is_some() {
+            "Exited".to_string()
+        } else {
+            record.state.label().to_string()
+        };
         let header = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
             .h(px(36.0))
+            .min_h(px(36.0))
+            .max_h(px(36.0))
+            .overflow_hidden()
             .px_3()
             .border_b_1()
             .border_color(theme.border)
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
                     .child(record.name.clone()),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_size(px(12.0))
                     .text_color(theme.muted_foreground)
                     .child(format!(
-                        "PID {}\n{}\n{}",
+                        "PID {}  {}  {}",
                         record.key.pid,
                         record.user,
-                        record.state.label()
+                        header_state
                     )),
             )
             .when_some(record.arch.value(), |this, arch| {
@@ -6914,9 +6930,7 @@ impl Render for DetailsView {
             .child(header)
             .when_some(exited_banner, |this, banner| this.child(banner))
             .child(tabs)
-            .child(div().flex_1().min_h(px(0.0)).p_2().child(body))
-            .child(summary_splitter)
-            .child(summary)
+            .child(div().flex_1().min_h(px(0.0)).overflow_hidden().p_2().child(body))
             .into_any_element()
     }
 }
@@ -6980,11 +6994,16 @@ fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
     };
     let theme = cx.theme().colors;
     let details = view.details_snapshot();
+    let state_label = if view.exited_at.is_some() {
+        "Exited".to_string()
+    } else {
+        record.state.label().to_string()
+    };
     let mut rows: Vec<(&'static str, String)> = vec![
         ("PID", record.key.pid.to_string()),
         ("Parent PID", record.ppid.to_string()),
         ("User", format!("{} ({})", record.user, record.uid)),
-        ("State", record.state.label().to_string()),
+        ("State", state_label),
         ("CPU", record.cpu_label()),
         ("Memory", format_bytes(record.memory_bytes)),
         ("Threads", record.threads.to_string()),
@@ -7028,7 +7047,15 @@ fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
                         .text_color(theme.foreground)
                         .child(label),
                 )
-                .child(div().flex_1().text_size(px(12.0)).child(value)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .child(ellipsize(&value, 96).0),
+                ),
         );
     }
     content.into_any_element()
@@ -7346,7 +7373,15 @@ fn details_security(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> An
                         .border_b_1()
                         .border_color(theme.border)
                         .child(div().w(px(140.0)).text_size(px(12.0)).text_color(theme.muted_foreground).child(label))
-                        .child(div().flex_1().text_size(px(12.0)).child(value)),
+                        .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .child(ellipsize(&value, 96).0),
+                ),
                 );
             }
             content.into_any_element()
