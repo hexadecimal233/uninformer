@@ -5341,7 +5341,7 @@ fn chart_element_sized<T: ChartHost + 'static>(
         .flat_map(|(_, series)| series.values.iter().copied())
         .fold(0.0f32, f32::max);
     let floor = if id.contains("power") {
-        20.0
+        5.0
     } else if suffix.contains("B/s") {
         1_048_576.0
     } else {
@@ -5381,6 +5381,8 @@ fn chart_element_sized<T: ChartHost + 'static>(
     let origin_for_canvas = origin.clone();
     let hover_for_canvas = state.relative;
     let grid = theme.border;
+    let power_chart = id.contains("power");
+    let stroke_override = theme.foreground;
     let canvas = canvas(
         move |bounds, _window, _cx| {
             (
@@ -5393,9 +5395,11 @@ fn chart_element_sized<T: ChartHost + 'static>(
                 grid,
                 stacked,
                 show_axes,
+                power_chart,
+                stroke_override,
             )
         },
-        move |_, (bounds, series, hidden, origin, hover, max, grid, stacked, show_axes), window, _cx| {
+        move |_, (bounds, series, hidden, origin, hover, max, grid, stacked, show_axes, power_chart, stroke_override), window, _cx| {
             origin.set((
                 bounds.origin.x.as_f32(),
                 bounds.origin.y.as_f32(),
@@ -5421,7 +5425,7 @@ fn chart_element_sized<T: ChartHost + 'static>(
                     continue;
                 }
                 let mut fill = PathBuilder::fill();
-                let mut line = PathBuilder::stroke(px(1.4));
+                let mut line = PathBuilder::stroke(px(if power_chart { 2.0 } else { 1.4 }));
                 let mut started = false;
                 let mut top_points = Vec::with_capacity(series.values.len());
                 let mut bottom_points = Vec::with_capacity(series.values.len());
@@ -5471,7 +5475,10 @@ fn chart_element_sized<T: ChartHost + 'static>(
                     );
                 }
                 if let Ok(path) = line.build() {
-                    let _ = window.paint_path(path, series.color);
+                    let _ = window.paint_path(
+                        path,
+                        if power_chart { stroke_override } else { series.color },
+                    );
                 }
             }
             if let Some(relative) = hover {
@@ -6949,7 +6956,7 @@ impl MonitorView {
                                 div()
                                     .w(px(130.0))
                                     .text_color(theme.muted_foreground)
-                                    .child(ellipsize(label, 22).0),
+                                    .child(ellipsize(label, 16).0),
                             )
                             .child(div().flex_1().child(text.to_string())),
                     );
@@ -7234,7 +7241,7 @@ impl MonitorView {
                 active.percent,
                 active.suffix,
                 active.stacked,
-                420.0,
+                if active.id.contains("power") { 520.0 } else { 420.0 },
                 true,
                 true,
             )
@@ -7260,6 +7267,7 @@ impl MonitorView {
                         .flex()
                         .flex_row()
                         .items_center()
+                        .flex_1()
                         .min_h(px(20.0))
                         .border_b_1()
                         .border_color(theme.border)
@@ -7272,14 +7280,14 @@ impl MonitorView {
                                 .text_size(px(10.0))
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
-                                .child(ellipsize(label, 22).0),
+                                .child(ellipsize(label, 16).0),
                         )
                         .child({
                             let (text, tip) = match value.split_once('\u{1}') {
                                 Some((text, tip)) => (text.to_string(), Some(tip.to_string())),
                                 None => (value.clone(), None),
                             };
-                            let (shown, truncated) = ellipsize(&text, 26);
+                            let (shown, truncated) = ellipsize(&text, 18);
                             let full = tip.unwrap_or_else(|| value.clone());
                             let cell = div()
                                 .flex_1()
@@ -8098,23 +8106,23 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                         || sensor.name.contains("PDTR")
                         || sensor.name.to_lowercase().contains("gpu"))
             }) {
-                let label = if sensor.name.contains("PDTR") {
-                    "SMC PDTR".to_string()
+                let label = if sensor.name.contains("PSTR") {
+                    "System power (PSTR)".to_string()
+                } else if sensor.name.contains("PDTR") {
+                    "DC input (PDTR)".to_string()
+                } else if sensor.name.contains("PPBR") {
+                    "Battery power (PPBR)".to_string()
                 } else if sensor.name.to_lowercase().contains("gpu") {
-                    "GPU power (IOReport)".to_string()
+                    "GPU energy (IOReport)".to_string()
                 } else {
                     sensor.name.clone()
                 };
-                let value = if sensor.name.contains("PDTR") {
-                    "Unavailable\u{1}PDTR unit/key is unverified by the platform".to_string()
-                } else {
-                    match sensor.value.value() {
-                        Some(value) => format!("{value:.2} W"),
-                        None => format!(
-                            "Unavailable\u{1}{}",
-                            sensor.value.reason().unwrap_or("No power value")
-                        ),
-                    }
+                let value = match sensor.value.value() {
+                    Some(value) => format!("{value:.2} W"),
+                    None => format!(
+                        "Unavailable\u{1}{}",
+                        sensor.value.reason().unwrap_or("No power value")
+                    ),
                 };
                 rows.push((label, value));
             }

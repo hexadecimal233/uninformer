@@ -25,6 +25,10 @@ pub fn set_history_capacity(samples: u64) {
     HISTORY_CAPACITY.store(samples.clamp(60, 86_400), Ordering::Relaxed);
 }
 
+fn watchdog_missed(last: u64, now: u64) -> bool {
+    last == now
+}
+
 fn interval() -> Duration {
     Duration::from_millis(INTERVAL_MS.load(Ordering::Relaxed).clamp(250, 60_000))
 }
@@ -157,7 +161,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(interval() * 3);
                         let now = beat.load(Ordering::Relaxed);
-                        if now == last && !stop.load(Ordering::Relaxed) {
+                        if watchdog_missed(last, now) && !stop.load(Ordering::Relaxed) {
                             eprintln!(
                                 "uninformer: system sampler has not published for {} ms",
                                 interval().as_millis() * 3
@@ -475,5 +479,16 @@ fn sleep_remaining(started: Instant, interval: Duration) {
     let elapsed = started.elapsed();
     if elapsed < interval {
         thread::sleep(interval - elapsed);
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::watchdog_missed;
+
+    #[test]
+    fn watchdog_fires_only_when_the_beat_is_unchanged() {
+        assert!(watchdog_missed(7, 7));
+        assert!(!watchdog_missed(7, 8));
     }
 }
