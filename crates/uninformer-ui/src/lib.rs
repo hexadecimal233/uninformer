@@ -446,7 +446,7 @@ impl Default for UiSettings {
             statistics_rail_width: 260.0,
             one_graph_per_cpu: false,
             start_page: 0,
-            refresh_ms: 1000,
+            refresh_ms: 2000,
             history_samples: 3600,
             decimal_units: false,
             density: "normal".to_string(),
@@ -624,7 +624,7 @@ fn load_settings() -> UiSettings {
             }
             "one_graph_per_cpu" => settings.one_graph_per_cpu = value.trim() == "true",
             "start_page" => settings.start_page = value.trim().parse().unwrap_or(0).min(2),
-            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(1000).clamp(250, 60_000),
+            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(2000).clamp(250, 60_000),
             "history_samples" => settings.history_samples = value.trim().parse().unwrap_or(3600).clamp(60, 86_400),
             "decimal_units" => settings.decimal_units = value.trim() == "true",
             "density" => settings.density = if value.trim() == "compact" { "compact".into() } else { "normal".into() },

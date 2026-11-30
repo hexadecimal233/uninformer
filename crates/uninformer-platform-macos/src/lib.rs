@@ -789,6 +789,8 @@ pub struct MacProcessSource {
     arch_cache: HashMap<String, Option<i32>>,
     fd_buffer: Vec<ProcFdInfo>,
     fd_cache: HashMap<ProcessKey, (Instant, u32, u32)>,
+    cwd_cache: HashMap<ProcessKey, FieldState<String>>,
+    file_meta_cache: HashMap<String, (FieldState<u64>, FieldState<u64>)>,
 }
 
 impl MacProcessSource {
@@ -823,6 +825,8 @@ impl MacProcessSource {
             arch_cache: HashMap::new(),
             fd_buffer: Vec::new(),
             fd_cache: HashMap::new(),
+            cwd_cache: HashMap::new(),
+            file_meta_cache: HashMap::new(),
         }
     }
 
@@ -1066,7 +1070,13 @@ impl ProcessSource for MacProcessSource {
                 self.cmdline_cache.insert(key, value.clone());
                 value
             };
-            let cwd = process_cwd(pid);
+            let cwd = if let Some(cached) = self.cwd_cache.get(&key) {
+                cached.clone()
+            } else {
+                let value = process_cwd(pid);
+                self.cwd_cache.insert(key, value.clone());
+                value
+            };
             let bundle_id = match &exe {
                 FieldState::Value(path) => {
                     if let Some(cached) = self.bundle_cache.get(path) {
@@ -1085,23 +1095,35 @@ impl ProcessSource for MacProcessSource {
                     "No launchd job currently owns this PID".to_string(),
                 ),
             };
-            let file_metadata = exe
-                .value()
-                .and_then(|path| std::fs::metadata(path).ok());
-            let file_modified = file_metadata
-                .as_ref()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| FieldState::Value(duration.as_secs()))
-                .unwrap_or_else(|| {
-                    FieldState::Unavailable("Executable metadata is not readable".into())
-                });
-            let file_size = file_metadata
-                .as_ref()
-                .map(|meta| FieldState::Value(meta.len()))
-                .unwrap_or_else(|| {
-                    FieldState::Unavailable("Executable metadata is not readable".into())
-                });
+            let (file_modified, file_size) = if let Some(path) = exe.value() {
+                if let Some(cached) = self.file_meta_cache.get(path) {
+                    cached.clone()
+                } else {
+                    let meta = std::fs::metadata(path).ok();
+                    let modified = meta
+                        .as_ref()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| FieldState::Value(duration.as_secs()))
+                        .unwrap_or_else(|| {
+                            FieldState::Unavailable("Executable metadata is not readable".into())
+                        });
+                    let size = meta
+                        .as_ref()
+                        .map(|meta| FieldState::Value(meta.len()))
+                        .unwrap_or_else(|| {
+                            FieldState::Unavailable("Executable metadata is not readable".into())
+                        });
+                    let value = (modified, size);
+                    self.file_meta_cache.insert(path.clone(), value.clone());
+                    value
+                }
+            } else {
+                (
+                    FieldState::Unavailable("Executable metadata is not readable".into()),
+                    FieldState::Unavailable("Executable metadata is not readable".into()),
+                )
+            };
             let cached_fds = self
                 .fd_cache
                 .get(&key)
