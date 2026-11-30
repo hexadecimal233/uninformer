@@ -79,6 +79,7 @@ fn fill_process_cpu_from_helper(
         row.system_time_ns = sample.system_time_ns;
         row.memory_bytes = sample.resident_bytes;
         row.resident_bytes = FieldState::Value(sample.resident_bytes);
+        row.memory_unavailable = None;
         row.cpu_unavailable = None;
     }
 }
@@ -450,7 +451,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-network-sampler",
-            interval(),
+            Duration::from_secs(2),
             move || source.sample(),
             move |value| store_stores.network.store(Arc::new(value)),
             |value: &mut NetworkSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -465,7 +466,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-service-sampler",
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             move || source.sample(),
             move |value| store_stores.services.store(Arc::new(value)),
             |value: &mut ServiceSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -481,7 +482,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-disk-sampler",
-            Duration::from_secs(2),
+            Duration::from_secs(4),
             move || {
                 let mut snapshot = source.sample();
                 fill_disk_smart(
@@ -503,7 +504,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-gpu-sampler",
-            interval(),
+            Duration::from_secs(3),
             move || source.sample(),
             move |value| store_stores.gpus.store(Arc::new(value)),
             |value: &mut GpuSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -518,7 +519,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-npu-sampler",
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             move || source.sample(),
             move |value| store_stores.npus.store(Arc::new(value)),
             |value: &mut NpuSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -533,7 +534,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-sensor-sampler",
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             move || source.sample(),
             move |value| store_stores.sensors.store(Arc::new(value)),
             |value: &mut SensorSnapshot| value.generation = value.generation.wrapping_add(1),

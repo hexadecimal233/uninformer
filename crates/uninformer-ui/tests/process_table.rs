@@ -31,6 +31,7 @@ fn record(pid: u32, ppid: u32, name: &str, cpu: f32, threads: u32) -> ProcessRec
         user_time_ns: 1,
         system_time_ns: 0,
         memory_bytes: 1024,
+        memory_unavailable: None,
         resident_bytes: FieldState::Value(1024),
         peak_resident_bytes: FieldState::Unavailable("test".into()),
         private_peak_bytes: FieldState::Unavailable("test".into()),

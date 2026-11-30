@@ -1133,6 +1133,11 @@ impl ProcessSource for MacProcessSource {
                 user_time_ns: rusage.map(|r| mach_ticks_to_ns(r.ri_user_time)).unwrap_or(0),
                 system_time_ns: rusage.map(|r| mach_ticks_to_ns(r.ri_system_time)).unwrap_or(0),
                 memory_bytes,
+                memory_unavailable: if task.is_none() && rusage.is_none() {
+                    Some("Requires privileged helper".to_string())
+                } else {
+                    None
+                },
                 resident_bytes: task
                     .map(|t| FieldState::Value(t.pti_resident_size))
                     .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),

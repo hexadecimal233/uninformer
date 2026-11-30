@@ -1509,7 +1509,7 @@ impl Shell {
             .border_t_1()
             .border_color(cx.theme().colors.border)
             .text_size(px(12.0))
-            .text_color(cx.theme().colors.muted_foreground)
+            .text_color(cx.theme().colors.foreground)
             .child(left)
             .child(right)
             .into_any_element()
@@ -1686,7 +1686,11 @@ impl Shell {
             .gap_1()
             .overflow_hidden()
             .when(column.right, |this| this.justify_end())
-            .text_color(tone_color(cell.tone, theme));
+            .text_color(if cell.tone == Tone::Muted {
+                theme.foreground
+            } else {
+                tone_color(cell.tone, theme)
+            });
         if column.id == "name" && has_children {
             let toggle_target = target.clone();
             element = element.child(
@@ -1726,12 +1730,12 @@ impl Shell {
                 .child(
                     Icon::new(IconName::Lock)
                         .size(px(11.0))
-                        .text_color(theme.muted_foreground),
+                        .text_color(theme.foreground),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(theme.muted_foreground)
+                        .text_color(theme.foreground)
                         .child("–"),
                 );
         } else if let Some(values) = &cell.spark {
@@ -1771,7 +1775,7 @@ impl Shell {
                         .text_size(px(12.0))
                         .child(cell.text.clone()),
                 )
-                .child(div().w(px(44.0)).h(px(14.0)).flex_shrink_0().child(spark));
+                .child(div().w(px(34.0)).h(px(14.0)).flex_shrink_0().child(spark));
             let _ = last;
         } else {
             let text = div()
@@ -2228,7 +2232,15 @@ fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
         "threads" => UiCell::text(record.threads.to_string(), Tone::Muted),
         "handles" => UiCell::state(&record.handles, Tone::Normal),
         "ports" => UiCell::state(&record.ports, Tone::Muted),
-        "memory" => UiCell::text(format_bytes(record.memory_bytes), Tone::Normal),
+        "memory" => match &record.memory_unavailable {
+            Some(reason) => UiCell {
+                text: String::new(),
+                tone: Tone::Muted,
+                spark: None,
+                tooltip: Some(reason.clone()),
+            },
+            None => UiCell::text(format_bytes(record.memory_bytes), Tone::Normal),
+        },
         "virtual" => UiCell::state(&record.virtual_bytes, Tone::Muted).formatted_bytes(),
         "private" => UiCell::state(&record.private_bytes, Tone::Muted).formatted_bytes(),
         "compressed" => UiCell::state(&record.compressed_bytes, Tone::Muted).formatted_bytes(),
@@ -2398,6 +2410,7 @@ fn combined_reason(first: &str, second: &str) -> String {
 
 fn build_process_page(shell: &Shell) -> PageData {
     let mut rows = Vec::new();
+    let show_cpu_graph = load_settings().process_cpu_graph;
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -2419,7 +2432,7 @@ fn build_process_page(shell: &Shell) -> PageData {
             .iter()
             .map(|column| process_cell(column.id, record, now_secs))
             .collect();
-        if load_settings().process_cpu_graph {
+        if show_cpu_graph {
             if let Some(cpu_index) = PROCESS_COLUMN_CATALOG
                 .iter()
                 .position(|column| column.id == "cpu")
@@ -2812,7 +2825,8 @@ fn table_header(
         .border_b_1()
         .border_color(theme.border)
         .text_size(px(ui_font_size()))
-        .text_color(theme.muted_foreground)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
         .on_drag_move(cx.listener(
             |this, event: &DragMoveEvent<ColumnResizeDrag>, _, cx| {
                 let drag = event.drag(cx);
@@ -4011,8 +4025,8 @@ impl Shell {
                     .child(
                         div()
                             .w(px(86.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(12.0))
+                            .text_color(theme.foreground)
                             .child(label.to_string()),
                     )
                     .child(
@@ -6799,7 +6813,7 @@ fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
                     div()
                         .w(px(140.0))
                         .text_size(px(12.0))
-                        .text_color(theme.muted_foreground)
+                        .text_color(theme.foreground)
                         .child(label),
                 )
                 .child(div().flex_1().text_size(px(12.0)).child(value)),
@@ -7780,8 +7794,8 @@ impl MonitorView {
                         .child(
                             div()
                                 .text_size(px(10.0))
-                                .when(selected, |this| this.text_color(gpui_kit::white().opacity(0.85)))
-                                .when(!selected, |this| this.text_color(theme.muted_foreground))
+                                .when(selected, |this| this.text_color(gpui_kit::white()))
+                                .when(!selected, |this| this.text_color(theme.foreground))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(module_subtitle(item)),

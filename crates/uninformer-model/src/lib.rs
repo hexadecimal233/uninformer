@@ -153,6 +153,8 @@ pub struct ProcessRecord {
     pub system_time_ns: u64,
     /// macOS: phys_footprint (private/commit proxy). Linux: PSS/RSS resident.
     pub memory_bytes: u64,
+    /// Set when task-port memory is denied; rows must show a reason, not 0.
+    pub memory_unavailable: Option<String>,
     pub resident_bytes: FieldState<u64>,
     pub peak_resident_bytes: FieldState<u64>,
     pub private_peak_bytes: FieldState<u64>,

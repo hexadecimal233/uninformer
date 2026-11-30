@@ -457,6 +457,7 @@ fn inaccessible_row(pid: i32, err: &std::io::Error) -> ProcessRecord {
         user_time_ns: 0,
         system_time_ns: 0,
         memory_bytes: 0,
+        memory_unavailable: Some(err.to_string()),
         resident_bytes: FieldState::Unavailable(reason.clone()),
         peak_resident_bytes: FieldState::Unavailable(reason.clone()),
         private_peak_bytes: FieldState::Unavailable(reason.clone()),
