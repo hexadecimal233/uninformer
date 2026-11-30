@@ -501,7 +501,7 @@ mod rusage_layout_tests {
             let mut rusage = RusageInfoV6::default();
             let result = unsafe {
                 super::proc_pid_rusage(
-                    std::process::id() as i32,
+                    unsafe { libc::getpid() },
                     super::RUSAGE_INFO_V6,
                     &mut rusage as *mut RusageInfoV6 as *mut libc::c_void,
                 )
