@@ -3120,34 +3120,6 @@ fn source_strip(sources: Vec<SourceStatus>, cx: &App) -> AnyElement {
                 .child(source.label),
         );
     }
-    let mut legend = div().flex().flex_row().items_center().gap_2().pl_2();
-    for (kind, label) in [
-        (CoreKind::Efficiency, "Efficiency"),
-        (CoreKind::Performance, "Performance"),
-        (CoreKind::Super, "Super"),
-    ] {
-        if !sample.core_kinds.contains(&kind) {
-            continue;
-        }
-        let color: Hsla = match kind {
-            CoreKind::Efficiency => gpui_kit::rgb(0x2dd4bf).into(),
-            CoreKind::Performance => gpui_kit::rgb(0x60a5fa).into(),
-            CoreKind::Super => gpui_kit::rgb(0xc084fc).into(),
-            CoreKind::Unknown => theme.muted_foreground,
-        };
-        legend = legend.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .text_size(px(10.0))
-                .text_color(theme.muted_foreground)
-                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
-                .child(label),
-        );
-    }
-    strip = strip.child(legend);
     strip.into_any_element()
 }
 
@@ -8574,6 +8546,34 @@ fn per_core_strip(
                 ),
         );
     }
+    let mut legend = div().flex().flex_row().items_center().gap_2().pl_2();
+    for (kind, label) in [
+        (CoreKind::Efficiency, "Efficiency"),
+        (CoreKind::Performance, "Performance"),
+        (CoreKind::Super, "Super"),
+    ] {
+        if !sample.core_kinds.contains(&kind) {
+            continue;
+        }
+        let color: Hsla = match kind {
+            CoreKind::Efficiency => gpui_kit::rgb(0x2dd4bf).into(),
+            CoreKind::Performance => gpui_kit::rgb(0x60a5fa).into(),
+            CoreKind::Super => gpui_kit::rgb(0xc084fc).into(),
+            CoreKind::Unknown => theme.muted_foreground,
+        };
+        legend = legend.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_size(px(10.0))
+                .text_color(theme.muted_foreground)
+                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
+                .child(label),
+        );
+    }
+    strip = strip.child(legend);
     strip.into_any_element()
 }
 
