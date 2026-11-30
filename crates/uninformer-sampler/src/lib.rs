@@ -22,6 +22,7 @@ pub struct HelperTaskSample {
     pub user_time_ns: u64,
     pub system_time_ns: u64,
     pub resident_bytes: u64,
+    pub footprint_bytes: u64,
     pub virtual_bytes: u64,
     pub thread_count: u32,
 }
@@ -77,7 +78,11 @@ fn fill_process_cpu_from_helper(
         row.cpu_time_ns = total;
         row.user_time_ns = sample.user_time_ns;
         row.system_time_ns = sample.system_time_ns;
-        row.memory_bytes = sample.resident_bytes;
+        row.memory_bytes = if sample.footprint_bytes > 0 {
+            sample.footprint_bytes
+        } else {
+            sample.resident_bytes
+        };
         row.resident_bytes = FieldState::Value(sample.resident_bytes);
         row.memory_unavailable = None;
         row.cpu_unavailable = None;
@@ -678,6 +683,7 @@ mod helper_fallback_tests {
                 user_time_ns: 100,
                 system_time_ns: 50,
                 resident_bytes: 4096,
+                footprint_bytes: 6144,
                 virtual_bytes: 8192,
                 thread_count: 2,
             })

@@ -38,6 +38,7 @@ use uninformer_platform::{
 };
 
 const PROC_ALL_PIDS: i32 = 1;
+const PROC_PIDTASKALLINFO: i32 = 2;
 const PROC_PIDTBSDINFO: i32 = 3;
 const PROC_PIDTASKINFO: i32 = 4;
 const PROC_PIDARCHINFO: i32 = 19;
@@ -190,6 +191,13 @@ struct ProcRegionInfo {
 struct ProcRegionWithPathInfo {
     prp_prinfo: ProcRegionInfo,
     prp_vip: VnodeInfoPath,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcTaskAllInfo {
+    pbsd: ProcBsdInfo,
+    ptinfo: ProcTaskInfo,
 }
 
 #[repr(C)]
@@ -608,6 +616,7 @@ unsafe extern "C" {
     ) -> i32;
     fn proc_pidpath(pid: i32, buffer: *mut libc::c_void, buffersize: u32) -> i32;
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut libc::c_void) -> i32;
+    fn task_for_pid(target_tport: u32, pid: i32, t: *mut u32) -> i32;
 }
 
 #[link(name = "System")]
@@ -4924,6 +4933,122 @@ mod tests {
     }
 
     #[test]
+    fn same_user_task_and_rusage_reads_succeed() {
+        let pid = unsafe { libc::getpid() };
+        let mut task = ProcTaskInfo::default();
+        let task_size = std::mem::size_of::<ProcTaskInfo>() as i32;
+        let rc = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTASKINFO,
+                0,
+                &mut task as *mut _ as *mut libc::c_void,
+                task_size,
+            )
+        };
+        assert_eq!(rc, task_size, "same-user PROC_PIDTASKINFO must succeed");
+        assert!(task.pti_resident_size > 0);
+        assert!(task.pti_virtual_size > 0);
+
+        let mut all = ProcTaskAllInfo::default();
+        let all_size = std::mem::size_of::<ProcTaskAllInfo>() as i32;
+        let rc = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTASKALLINFO,
+                0,
+                &mut all as *mut _ as *mut libc::c_void,
+                all_size,
+            )
+        };
+        assert_eq!(rc, all_size, "same-user PROC_PIDTASKALLINFO must succeed");
+        assert_eq!(all.pbsd.pbi_pid, pid as u32);
+        assert!(all.ptinfo.pti_resident_size > 0);
+
+        let mut rusage = RusageInfoV6::default();
+        let rc = unsafe {
+            proc_pid_rusage(pid, RUSAGE_INFO_V6, &mut rusage as *mut _ as *mut libc::c_void)
+        };
+        assert_eq!(rc, 0, "same-user proc_pid_rusage must succeed");
+        assert!(rusage.ri_phys_footprint > 0);
+        assert!(rusage.ri_resident_size > 0);
+    }
+
+    #[test]
+    #[ignore = "requires an unprivileged macOS 27.3 host; root can read other-user task info"]
+    fn other_user_task_and_rusage_are_denied_but_sysctl_bsd_is_readable() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: running as root");
+            return;
+        }
+        let pid = 1; // launchd, uid 0
+        let mut task = ProcTaskInfo::default();
+        let task_size = std::mem::size_of::<ProcTaskInfo>() as i32;
+        let rc = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTASKINFO,
+                0,
+                &mut task as *mut _ as *mut libc::c_void,
+                task_size,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "other-user task info must be EPERM"
+        );
+
+        let mut bsd = ProcBsdInfo::default();
+        let bsd_size = std::mem::size_of::<ProcBsdInfo>() as i32;
+        let rc = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut bsd as *mut _ as *mut libc::c_void,
+                bsd_size,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        let mut rusage = RusageInfoV6::default();
+        let rc = unsafe {
+            proc_pid_rusage(pid, RUSAGE_INFO_V6, &mut rusage as *mut _ as *mut libc::c_void)
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buffer = [0u8; 648];
+        let mut size = buffer.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "KERN_PROC_PID must remain readable for other users");
+        assert!(size >= 600);
+
+        let mut port = 0u32;
+        let kr = unsafe { task_for_pid(mach_task_self(), pid, &mut port) };
+        assert_ne!(kr, 0, "task_for_pid must not grant an unentitled task port");
+    }
+
+    #[test]
     fn procargs_fixture_parses_arguments_and_environment() {
         let mut buffer = Vec::new();
         buffer.extend_from_slice(&3i32.to_ne_bytes());
@@ -4969,6 +5094,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<SocketInfo>(), 768);
         assert_eq!(std::mem::size_of::<ProcRegionWithPathInfo>(), 1272);
         assert_eq!(std::mem::size_of::<ProcThreadInfo>(), 112);
+        assert_eq!(std::mem::size_of::<ProcTaskAllInfo>(), 232);
         assert_eq!(std::mem::size_of::<VnodeFdInfoWithPath>(), 1200);
         assert_eq!(std::mem::size_of::<PipeFdInfo>(), 184);
     }

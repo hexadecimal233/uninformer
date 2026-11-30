@@ -135,6 +135,7 @@ impl HelperOps for PrivilegedHandle {
                 user_time_ns: info.user_time_ns,
                 system_time_ns: info.system_time_ns,
                 resident_bytes: info.resident_size,
+                footprint_bytes: info.footprint,
                 virtual_bytes: info.virtual_size,
                 thread_count: info.thread_count,
             }),

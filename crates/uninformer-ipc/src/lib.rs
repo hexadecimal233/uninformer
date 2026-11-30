@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_MEMORY_READ: u32 = 16 * 1024 * 1024;
@@ -418,6 +418,7 @@ pub struct TaskInfo {
     pub start_time: u64,
     pub virtual_size: u64,
     pub resident_size: u64,
+    pub footprint: u64,
     pub user_time_ns: u64,
     pub system_time_ns: u64,
     pub suspend_count: i32,
@@ -1098,6 +1099,7 @@ mod tests {
                     start_time,
                     virtual_size: 1,
                     resident_size: 1,
+                    footprint: 1,
                     user_time_ns: 1,
                     system_time_ns: 1,
                     suspend_count: 0,
