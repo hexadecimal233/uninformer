@@ -138,6 +138,7 @@ struct LinuxProcessSource {
     tty_cache: HashMap<u32, String>,
     tty_refresh: Instant,
     clock_ticks: u64,
+    logical_cpus: f64,
     host_machine: u16,
     host_machine_name: String,
     binfmt: Vec<BinfmtHandler>,
@@ -159,6 +160,7 @@ impl LinuxProcessSource {
             tty_cache: HashMap::new(),
             tty_refresh: Instant::now() - std::time::Duration::from_secs(60),
             clock_ticks,
+            logical_cpus: unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as f64,
             host_machine,
             host_machine_name,
             binfmt: read_binfmt_handlers(),
@@ -225,14 +227,16 @@ impl LinuxProcessSource {
                 start: stat.starttime,
             };
             let cpu_ticks = stat.utime.saturating_add(stat.stime);
-            let (read_bytes, write_bytes, io_reason) = read_proc_io(&base);
+            let (read_bytes, write_bytes, io_reason, io_syscr, io_syscw, io_cancelled) =
+                read_proc_io(&base);
             let (cpu_percent, read_bps, write_bps) = if let Some(previous) = self.previous.get(&key) {
                 let elapsed = now.duration_since(previous.at).as_secs_f64();
                 if elapsed > 0.0 {
                     let cpu_delta = cpu_ticks.saturating_sub(previous.cpu_ticks) as f64
                         / self.clock_ticks as f64;
+                    let per_core = (cpu_delta / elapsed * 100.0) as f32;
                     (
-                        (cpu_delta / elapsed * 100.0) as f32,
+                        per_core / self.logical_cpus as f32,
                         (read_bytes.saturating_sub(previous.read_bytes) as f64 / elapsed) as f32,
                         (write_bytes.saturating_sub(previous.write_bytes) as f64 / elapsed) as f32,
                     )
@@ -305,10 +309,61 @@ impl LinuxProcessSource {
                 gid: status.gid,
                 state: linux_state(stat.state),
                 cpu_percent,
+                cpu_per_core_percent: cpu_percent * self.logical_cpus as f32,
                 cpu_time_ns: ticks_to_ns(cpu_ticks, self.clock_ticks),
                 user_time_ns: ticks_to_ns(stat.utime, self.clock_ticks),
                 system_time_ns: ticks_to_ns(stat.stime, self.clock_ticks),
                 memory_bytes: memory,
+                resident_bytes: FieldState::Value(memory),
+                peak_resident_bytes: FieldState::Value(status.vm_hwm),
+                private_peak_bytes: FieldState::Unavailable(
+                    "VmPeak is virtual address space, not private peak memory".to_string(),
+                ),
+                shared_bytes: read_shared_bytes(&base),
+                io_read_ops: FieldState::Value(io_syscr),
+                io_write_ops: FieldState::Value(io_syscw),
+                io_other_ops: FieldState::Unavailable(
+                    "Linux has no third I/O operation class".to_string(),
+                ),
+                io_other_bytes: if io_cancelled > 0 {
+                    FieldState::Value(io_cancelled)
+                } else {
+                    FieldState::Unavailable("No cancelled-write (other) bytes reported".to_string())
+                },
+                context_switches: FieldState::Value(
+                    status
+                        .voluntary_ctxt
+                        .saturating_add(status.nonvoluntary_ctxt),
+                ),
+                cycles: FieldState::Unavailable(
+                    "Per-process CPU cycles require perf_event (privileged)".to_string(),
+                ),
+                description: FieldState::Unavailable(
+                    "Linux desktop Name/Comment requires parsing .desktop files".to_string(),
+                ),
+                version: FieldState::Unavailable(
+                    "Package version is not available from procfs".to_string(),
+                ),
+                company: FieldState::Unavailable(
+                    "Package maintainer is not available from procfs".to_string(),
+                ),
+                file_modified_secs: exe_path
+                    .as_ref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| FieldState::Value(duration.as_secs()))
+                    .unwrap_or_else(|| FieldState::Unavailable("Executable metadata is not readable".to_string())),
+                file_size: exe_path
+                    .as_ref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|meta| FieldState::Value(meta.len()))
+                    .unwrap_or_else(|| FieldState::Unavailable("Executable metadata is not readable".to_string())),
+                elevated: FieldState::Value(status.uid == 0),
+                mitigations: FieldState::Value(format!(
+                    "seccomp={:?} no_new_privs={:?} cap_eff={:?}",
+                    status.seccomp, status.no_new_privs, status.cap_eff
+                )),
                 virtual_bytes: FieldState::Value(stat.vsize),
                 private_bytes,
                 compressed_bytes: FieldState::Unavailable(
@@ -392,10 +447,28 @@ fn inaccessible_row(pid: i32, err: &std::io::Error) -> ProcessRecord {
         gid: 0,
         state: ProcessState::Unknown,
         cpu_percent: 0.0,
+        cpu_per_core_percent: 0.0,
         cpu_time_ns: 0,
         user_time_ns: 0,
         system_time_ns: 0,
         memory_bytes: 0,
+        resident_bytes: FieldState::Unavailable(reason.clone()),
+        peak_resident_bytes: FieldState::Unavailable(reason.clone()),
+        private_peak_bytes: FieldState::Unavailable(reason.clone()),
+        shared_bytes: FieldState::Unavailable(reason.clone()),
+        io_read_ops: FieldState::Unavailable(reason.clone()),
+        io_write_ops: FieldState::Unavailable(reason.clone()),
+        io_other_ops: FieldState::Unavailable(reason.clone()),
+        io_other_bytes: FieldState::Unavailable(reason.clone()),
+        context_switches: FieldState::Unavailable(reason.clone()),
+        cycles: FieldState::Unavailable(reason.clone()),
+        description: FieldState::Unavailable(reason.clone()),
+        version: FieldState::Unavailable(reason.clone()),
+        company: FieldState::Unavailable(reason.clone()),
+        file_modified_secs: FieldState::Unavailable(reason.clone()),
+        file_size: FieldState::Unavailable(reason.clone()),
+        elevated: FieldState::Unavailable(reason.clone()),
+        mitigations: FieldState::Unavailable(reason.clone()),
         virtual_bytes: FieldState::Unavailable(reason.clone()),
         private_bytes: FieldState::Unavailable(reason.clone()),
         compressed_bytes: FieldState::Unavailable(reason.clone()),
@@ -454,10 +527,10 @@ fn linux_state(state: char) -> ProcessState {
     }
 }
 
-fn read_proc_io(base: &Path) -> (u64, u64, Option<String>) {
+fn read_proc_io(base: &Path) -> (u64, u64, Option<String>, u64, u64, u64) {
     let text = match std::fs::read_to_string(base.join("io")) {
         Ok(text) => text,
-        Err(err) => return (0, 0, Some(format!("/proc io unavailable: {err}"))),
+        Err(err) => return (0, 0, Some(format!("/proc io unavailable: {err}")), 0, 0, 0),
     };
     let value = |key: &str| {
         text.lines()
@@ -465,7 +538,14 @@ fn read_proc_io(base: &Path) -> (u64, u64, Option<String>) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     };
-    (value("read_bytes:"), value("write_bytes:"), None)
+    (
+        value("read_bytes:"),
+        value("write_bytes:"),
+        None,
+        value("syscr:"),
+        value("syscw:"),
+        value("cancelled_write_bytes:"),
+    )
 }
 
 fn read_pss_or_rss(base: &Path, rss: u64) -> u64 {
@@ -493,6 +573,29 @@ fn read_pss_or_rss(base: &Path, rss: u64) -> u64 {
                 .map(|pages| pages.saturating_mul(page_size()))
         })
         .unwrap_or(0)
+}
+
+fn read_shared_bytes(base: &Path) -> FieldState<u64> {
+    let Ok(text) = std::fs::read_to_string(base.join("smaps_rollup")) else {
+        return FieldState::Unavailable("smaps_rollup is not readable".to_string());
+    };
+    let mut total = 0u64;
+    for line in text.lines() {
+        if line.starts_with("Shared_Clean:") || line.starts_with("Shared_Dirty:") {
+            if let Some(kb) = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                total = total.saturating_add(kb.saturating_mul(1024));
+            }
+        }
+    }
+    if total > 0 {
+        FieldState::Value(total)
+    } else {
+        FieldState::Unavailable("No shared pages reported".to_string())
+    }
 }
 
 fn read_private_bytes(base: &Path) -> FieldState<u64> {
@@ -603,9 +706,9 @@ fn dev_t_label(dev: u32) -> String {
 /// (Arm big.LITTLE / capacity-aware scheduling), where the maximum capacity
 /// group is Performance and lower capacities are Efficiency. When neither is
 /// available every core stays Unknown; nothing is guessed.
-fn read_core_kinds(count: usize) -> (Vec<CoreKind>, bool) {
+fn read_core_kinds(count: usize) -> (Vec<CoreKind>, bool, String) {
     if count == 0 {
-        return (Vec::new(), false);
+        return (Vec::new(), false, "No logical CPUs reported".to_string());
     }
     let mut kinds = vec![CoreKind::Unknown; count];
     let mut resolved = false;
@@ -622,19 +725,19 @@ fn read_core_kinds(count: usize) -> (Vec<CoreKind>, bool) {
         let _ = resolved;
     };
     apply_mask(
-        "/sys/devices/cpu_core/cpus",
+        "/sys/bus/event_source/devices/cpu_core/cpus",
         CoreKind::Performance,
         &mut kinds,
         &mut resolved,
     );
     apply_mask(
-        "/sys/devices/cpu_atom/cpus",
+        "/sys/bus/event_source/devices/cpu_atom/cpus",
         CoreKind::Efficiency,
         &mut kinds,
         &mut resolved,
     );
     if resolved {
-        return (kinds, true);
+        return (kinds, true, "hybrid PMU cpu_core/cpu_atom masks".to_string());
     }
     let mut capacities = Vec::with_capacity(count);
     for index in 0..count {
@@ -647,11 +750,19 @@ fn read_core_kinds(count: usize) -> (Vec<CoreKind>, bool) {
     }
     let known: Vec<u64> = capacities.iter().filter_map(|value| *value).collect();
     let Some(max) = known.iter().copied().max() else {
-        return (kinds, false);
+        return (
+            kinds,
+            false,
+            "No hybrid PMU masks or cpu_capacity values".to_string(),
+        );
     };
     let min = known.iter().copied().min().unwrap_or(max);
     if max == min {
-        return (kinds, false);
+        return (
+            kinds,
+            false,
+            "All cores report equal capacity (no hybrid topology)".to_string(),
+        );
     }
     for (index, capacity) in capacities.iter().enumerate() {
         if let Some(capacity) = capacity {
@@ -663,7 +774,11 @@ fn read_core_kinds(count: usize) -> (Vec<CoreKind>, bool) {
             resolved = true;
         }
     }
-    (kinds, resolved)
+    (
+        kinds,
+        resolved,
+        "cpu_capacity groups (max = Performance, lower = Efficiency)".to_string(),
+    )
 }
 
 /// Parse the kernel cpulist format: `0-3,8,10-11`.
@@ -888,7 +1003,8 @@ impl SystemSource for LinuxSystemSource {
         let (net_rx_bps, net_tx_bps) = rate_pair(&mut self.previous_net, net_rx, net_tx, now);
         let (gpu_name, gpu_percent, gpu_mem_used, gpu_mem_total) = read_gpu_primary();
         let battery = read_battery();
-        let (core_kinds, core_kinds_resolved) = read_core_kinds(per_core.len());
+        let (core_kinds, core_kinds_resolved, core_kind_source) =
+            read_core_kinds(per_core.len());
         SystemSample {
             cpu_percent,
             cpu_user_percent,
@@ -896,6 +1012,7 @@ impl SystemSource for LinuxSystemSource {
             per_core,
             core_kinds,
             core_kinds_resolved,
+            core_kind_source,
             cpu_brand: brand,
             mem_total: mem.total,
             mem_used: mem.total.saturating_sub(mem.available),

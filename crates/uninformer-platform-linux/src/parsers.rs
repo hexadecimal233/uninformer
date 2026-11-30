@@ -81,6 +81,10 @@ pub struct StatusFields {
     pub vm_rss: u64,
     pub vm_size: u64,
     pub vm_swap: u64,
+    pub vm_hwm: u64,
+    pub vm_peak: u64,
+    pub voluntary_ctxt: u64,
+    pub nonvoluntary_ctxt: u64,
     pub threads: u32,
     pub cap_eff: Option<u64>,
     pub seccomp: Option<u32>,
@@ -110,6 +114,10 @@ pub fn parse_status(text: &str) -> StatusFields {
         vm_rss: first("VmRSS:").unwrap_or(0).saturating_mul(1024),
         vm_size: first("VmSize:").unwrap_or(0).saturating_mul(1024),
         vm_swap: first("VmSwap:").unwrap_or(0).saturating_mul(1024),
+        vm_hwm: first("VmHWM:").unwrap_or(0).saturating_mul(1024),
+        vm_peak: first("VmPeak:").unwrap_or(0).saturating_mul(1024),
+        voluntary_ctxt: first("voluntary_ctxt_switches:").unwrap_or(0),
+        nonvoluntary_ctxt: first("nonvoluntary_ctxt_switches:").unwrap_or(0),
         threads: value("Threads:")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),

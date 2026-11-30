@@ -582,6 +582,7 @@ pub struct MacProcessSource {
     launchd_refresh: Instant,
     bundle_cache: HashMap<String, FieldState<String>>,
     cmdline_cache: HashMap<ProcessKey, FieldState<Vec<String>>>,
+    logical_cpus: f64,
     tty_cache: HashMap<u32, String>,
     tty_refresh: Instant,
 }
@@ -612,6 +613,7 @@ impl MacProcessSource {
             launchd_refresh: Instant::now() - std::time::Duration::from_secs(60),
             bundle_cache: HashMap::new(),
             cmdline_cache: HashMap::new(),
+            logical_cpus: sysctl_i32(b"hw.logicalcpu").unwrap_or(1).max(1) as f64,
             tty_cache: HashMap::new(),
             tty_refresh: Instant::now() - std::time::Duration::from_secs(60),
         }
@@ -775,15 +777,17 @@ impl ProcessSource for MacProcessSource {
             let disk_write = rusage.map(|r| r.values[17]).unwrap_or(0);
             let threads = task.map(|t| t.pti_threadnum.max(0) as u32).unwrap_or(0);
 
-            let (cpu_percent, disk_read_bps, disk_write_bps) =
+            let (mut cpu_percent, disk_read_bps, disk_write_bps) =
                 if let Some(previous) = self.previous.get(&key) {
                     let elapsed = now.duration_since(previous.at).as_secs_f64();
                     if elapsed > 0.0 {
                         let cpu_delta = cpu_ns.saturating_sub(previous.cpu_ns);
                         let read_delta = disk_read.saturating_sub(previous.disk_read);
                         let write_delta = disk_write.saturating_sub(previous.disk_write);
+                        let per_core =
+                            (cpu_delta as f64 / 1_000_000_000.0 / elapsed * 100.0) as f32;
                         (
-                            (cpu_delta as f64 / 1_000_000_000.0 / elapsed * 100.0) as f32,
+                            per_core / self.logical_cpus as f32,
                             (read_delta as f64 / elapsed) as f32,
                             (write_delta as f64 / elapsed) as f32,
                         )
@@ -794,6 +798,8 @@ impl ProcessSource for MacProcessSource {
                     (0.0, 0.0, 0.0)
                 };
 
+            let cpu_per_core_percent = cpu_percent * self.logical_cpus as f32;
+            let _ = &mut cpu_percent;
             next_previous.insert(
                 key,
                 PrevProc {
@@ -836,6 +842,23 @@ impl ProcessSource for MacProcessSource {
                     "No launchd job currently owns this PID".to_string(),
                 ),
             };
+            let file_metadata = exe
+                .value()
+                .and_then(|path| std::fs::metadata(path).ok());
+            let file_modified = file_metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| FieldState::Value(duration.as_secs()))
+                .unwrap_or_else(|| {
+                    FieldState::Unavailable("Executable metadata is not readable".into())
+                });
+            let file_size = file_metadata
+                .as_ref()
+                .map(|meta| FieldState::Value(meta.len()))
+                .unwrap_or_else(|| {
+                    FieldState::Unavailable("Executable metadata is not readable".into())
+                });
             let (handles, ports) = match process_fd_counts(pid) {
                 Ok((handles, ports)) => (FieldState::Value(handles), FieldState::Value(ports)),
                 Err(reason) => (
@@ -863,16 +886,64 @@ impl ProcessSource for MacProcessSource {
                 gid: bsd.pbi_gid,
                 state: process_state(bsd.pbi_status),
                 cpu_percent,
+                cpu_per_core_percent,
                 cpu_time_ns: cpu_ns,
                 user_time_ns: rusage.map(|r| r.values[0]).unwrap_or(0),
                 system_time_ns: rusage.map(|r| r.values[1]).unwrap_or(0),
                 memory_bytes,
+                resident_bytes: task
+                    .map(|t| FieldState::Value(t.pti_resident_size))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                peak_resident_bytes: FieldState::Unavailable(
+                    "macOS does not retain a per-process peak resident set".into(),
+                ),
+                private_peak_bytes: rusage
+                    .map(|r| FieldState::Value(r.values[34]))
+                    .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
+                shared_bytes: FieldState::Unavailable(
+                    "macOS does not expose a shared working-set split without task_for_pid".into(),
+                ),
+                io_read_ops: FieldState::Unavailable(
+                    "macOS exposes disk read bytes, not read operation counts".into(),
+                ),
+                io_write_ops: rusage
+                    .map(|r| FieldState::Value(r.values[27]))
+                    .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
+                io_other_ops: FieldState::Unavailable(
+                    "macOS has no third I/O operation class".into(),
+                ),
+                io_other_bytes: FieldState::Unavailable(
+                    "macOS has no third I/O byte class".into(),
+                ),
+                context_switches: task
+                    .map(|t| FieldState::Value(t.pti_csw.max(0) as u64))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                cycles: rusage
+                    .map(|r| FieldState::Value(r.values[30]))
+                    .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
+                description: FieldState::Unavailable(
+                    "CFBundleDisplayName is not read (bundle plist parsing is not implemented)".into(),
+                ),
+                version: FieldState::Unavailable(
+                    "CFBundleShortVersionString is not read (bundle plist parsing is not implemented)".into(),
+                ),
+                company: signature
+                    .value()
+                    .and_then(|info| info.team.clone())
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| FieldState::Unavailable("No signing team identifier".into())),
+                file_modified_secs: file_modified,
+                file_size,
+                elevated: FieldState::Value(bsd.pbi_uid == 0),
+                mitigations: FieldState::Unavailable(
+                    "Hardened runtime and entitlement flags are not summarized on macOS".into(),
+                ),
                 virtual_bytes: task
                     .map(|t| FieldState::Value(t.pti_virtual_size))
                     .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
-                private_bytes: FieldState::Unavailable(
-                    "macOS does not expose per-process private memory without task_for_pid".into(),
-                ),
+                private_bytes: task
+                    .map(|_| FieldState::Value(memory_bytes))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
                 compressed_bytes: FieldState::Unavailable(
                     "macOS does not expose per-process compressed memory".into(),
                 ),
@@ -974,7 +1045,8 @@ impl SystemSource for MacSystemSource {
         let gpu = iokit::gpu_stats();
         let battery = iokit::battery_stats();
 
-        let (core_kinds, core_kinds_resolved) = mac_core_kinds(per_core.len());
+        let (core_kinds, core_kinds_resolved, core_kind_source) =
+            mac_core_kinds(per_core.len());
         SystemSample {
             cpu_percent,
             cpu_user_percent,
@@ -982,6 +1054,7 @@ impl SystemSource for MacSystemSource {
             per_core,
             core_kinds,
             core_kinds_resolved,
+            core_kind_source,
             cpu_brand,
             mem_total,
             mem_used,
@@ -1114,38 +1187,150 @@ fn scan_dev_ttys() -> HashMap<u32, String> {
     map
 }
 
-/// Resolve logical CPU kinds from `hw.perflevelN`.
+/// Resolve logical CPU kinds from the IOKit device-tree `cluster-type`
+/// letters joined with `host_processor_info` index order.
 ///
-/// Verified on this host (Apple Silicon, macOS 27.3): IOKit
-/// `/device-tree/cpus/cpuN` reports `cluster-type` E,E,E,E,P,P for cpu-id 0..5,
-/// while `hw.perflevel0.name=Performance` (2 logical) and
-/// `hw.perflevel1.name=Efficiency` (4 logical). A single busy thread raised the
-/// load on `host_processor_info` indices 4 and 5, matching the P suffix, so the
-/// `host_processor_info` order is efficiency first, performance second. When
-/// `hw.perflevel*` is absent (Intel), kinds stay Unknown rather than guessed.
-fn mac_core_kinds(core_count: usize) -> (Vec<CoreKind>, bool) {
-    let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0);
-    if levels < 1 || core_count == 0 {
-        return (vec![CoreKind::Unknown; core_count], false);
-    }
-    let performance = sysctl_i32(b"hw.perflevel0.logicalcpu").unwrap_or(0).max(0) as usize;
-    let efficiency = sysctl_i32(b"hw.perflevel1.logicalcpu").unwrap_or(0).max(0) as usize;
-    if performance == 0 && efficiency == 0 {
-        return (vec![CoreKind::Unknown; core_count], false);
-    }
-    let mut kinds = Vec::with_capacity(core_count);
-    for index in 0..core_count {
-        let kind = if index < efficiency {
-            CoreKind::Efficiency
-        } else if index < efficiency + performance {
-            CoreKind::Performance
+/// Verified on this host: `/device-tree/cpus/cpuN` reports E,E,E,E,P,P and a
+/// busy thread raised `host_processor_info` indices 4 and 5, so index order is
+/// the same logical-cpu order. M5/M6 add a Super tier: with `hw.nperflevels`
+/// >= 3, `P` means Super and `M` means Performance; without a Super tier,
+/// `P` means Performance. Intel/VMs without cluster data stay Unknown.
+fn mac_core_kinds(core_count: usize) -> (Vec<CoreKind>, bool, String) {
+    let mut letters = io_cpu_letters();
+    letters.sort_by_key(|(index, _)| *index);
+    let resolved = letters.len() == core_count && core_count > 0;
+    if !resolved {
+        // Fallback: counts are still real, but the index join is inferred from
+        // the observed E-first order on M1 Pro and this host. Mark the source
+        // as inferred rather than presenting it as a per-CPU mapping.
+        let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0);
+        let performance = sysctl_i32(b"hw.perflevel0.logicalcpu").unwrap_or(0).max(0) as usize;
+        let super_tier = if levels >= 3 {
+            sysctl_i32(b"hw.perflevel0.logicalcpu").unwrap_or(0).max(0) as usize
         } else {
-            CoreKind::Unknown
+            0
         };
-        kinds.push(kind);
+        let efficiency = if levels >= 2 {
+            sysctl_i32(b"hw.perflevel1.logicalcpu").unwrap_or(0).max(0) as usize
+        } else {
+            0
+        };
+        if levels == 0 || (performance == 0 && efficiency == 0 && super_tier == 0) {
+            return (
+                vec![CoreKind::Unknown; core_count],
+                false,
+                "No hw.perflevel topology and no IOKit cluster data".to_string(),
+            );
+        }
+        let super_count = if levels >= 3 { super_tier } else { 0 };
+        let performance = if levels >= 3 {
+            sysctl_i32(b"hw.perflevel1.logicalcpu").unwrap_or(0).max(0) as usize
+        } else {
+            performance
+        };
+        let efficiency = if levels >= 3 {
+            sysctl_i32(b"hw.perflevel2.logicalcpu").unwrap_or(0).max(0) as usize
+        } else {
+            efficiency
+        };
+        let mut kinds = Vec::with_capacity(core_count);
+        for index in 0..core_count {
+            let kind = if index < efficiency {
+                CoreKind::Efficiency
+            } else if index < efficiency + performance {
+                CoreKind::Performance
+            } else if index < efficiency + performance + super_count {
+                CoreKind::Super
+            } else {
+                CoreKind::Unknown
+            };
+            kinds.push(kind);
+        }
+        let resolved = kinds.iter().any(|kind| *kind != CoreKind::Unknown);
+        return (
+            kinds,
+            resolved,
+            format!(
+                "hw.perflevel counts, E-first order inferred (IOKit cluster data unavailable: {} CPUs)",
+                letters.len()
+            ),
+        );
     }
-    let resolved = kinds.iter().any(|kind| *kind != CoreKind::Unknown);
-    (kinds, resolved)
+    let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0);
+    let has_super = levels >= 3;
+    let mut kinds = vec![CoreKind::Unknown; core_count];
+    for (index, letter) in letters {
+        if index >= core_count {
+            continue;
+        }
+        kinds[index] = match letter {
+            b'E' => CoreKind::Efficiency,
+            b'M' => CoreKind::Performance,
+            b'P' => {
+                if has_super {
+                    CoreKind::Super
+                } else {
+                    CoreKind::Performance
+                }
+            }
+            b'S' => CoreKind::Super,
+            _ => CoreKind::Unknown,
+        };
+    }
+    let any_unknown = kinds.iter().any(|kind| *kind == CoreKind::Unknown);
+    let source = if has_super {
+        "IOKit cluster-type E/M/P + hw.nperflevels (P=Super, M=Performance)".to_string()
+    } else {
+        "IOKit cluster-type E/P + host_processor_info order".to_string()
+    };
+    (
+        kinds,
+        !any_unknown,
+        if any_unknown {
+            format!("{source}; unknown cluster letter present")
+        } else {
+            source
+        },
+    )
+}
+
+fn io_cpu_letters() -> Vec<(usize, u8)> {
+    let mut result = Vec::new();
+    let Some(matching) = (unsafe { IOServiceMatching(c"IOPlatformDevice".as_ptr()) }) else {
+        return result;
+    };
+    let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
+    let mut iterator = 0u32;
+    if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut iterator) } != 0 {
+        return result;
+    }
+    loop {
+        let entry = IOIteratorNext(iterator);
+        if entry == 0 {
+            break;
+        }
+        let name = property_string(entry, "name").unwrap_or_default();
+        if let Some(index) = name
+            .strip_prefix("cpu")
+            .and_then(|rest| rest.parse::<usize>().ok())
+        {
+            if let Some(value) = property(entry, "cluster-type") {
+                let letter = if let Some(data) = value.downcast_ref::<CFData>() {
+                    unsafe { data.as_bytes_unchecked() }.first().copied()
+                } else {
+                    value
+                        .downcast_ref::<CFString>()
+                        .and_then(|text| text.to_string().bytes().next())
+                };
+                if let Some(letter) = letter {
+                    result.push((index, letter));
+                }
+            }
+        }
+        let _ = IOObjectRelease(entry);
+    }
+    let _ = IOObjectRelease(iterator);
+    result
 }
 
 fn rate_pair(

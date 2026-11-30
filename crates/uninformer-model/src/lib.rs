@@ -73,6 +73,7 @@ pub struct SignatureInfo {
 /// Performance class of a logical CPU, as reported by the platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreKind {
+    Super,
     Performance,
     Efficiency,
     Unknown,
@@ -81,6 +82,7 @@ pub enum CoreKind {
 impl CoreKind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Super => "Super",
             Self::Performance => "Performance",
             Self::Efficiency => "Efficiency",
             Self::Unknown => "Unknown",
@@ -89,6 +91,7 @@ impl CoreKind {
 
     pub fn short(self) -> &'static str {
         match self {
+            Self::Super => "S",
             Self::Performance => "P",
             Self::Efficiency => "E",
             Self::Unknown => "?",
@@ -139,12 +142,32 @@ pub struct ProcessRecord {
     pub uid: u32,
     pub gid: u32,
     pub state: ProcessState,
-    /// Percent of one CPU; may exceed 100 for multithreaded processes.
+    /// Percent of the whole machine (SI semantics).
     pub cpu_percent: f32,
+    /// Percent of one logical CPU; may exceed 100 for multithreaded processes.
+    pub cpu_per_core_percent: f32,
     pub cpu_time_ns: u64,
     pub user_time_ns: u64,
     pub system_time_ns: u64,
+    /// macOS: phys_footprint (private/commit proxy). Linux: PSS/RSS resident.
     pub memory_bytes: u64,
+    pub resident_bytes: FieldState<u64>,
+    pub peak_resident_bytes: FieldState<u64>,
+    pub private_peak_bytes: FieldState<u64>,
+    pub shared_bytes: FieldState<u64>,
+    pub io_read_ops: FieldState<u64>,
+    pub io_write_ops: FieldState<u64>,
+    pub io_other_ops: FieldState<u64>,
+    pub io_other_bytes: FieldState<u64>,
+    pub context_switches: FieldState<u64>,
+    pub cycles: FieldState<u64>,
+    pub description: FieldState<String>,
+    pub version: FieldState<String>,
+    pub company: FieldState<String>,
+    pub file_modified_secs: FieldState<u64>,
+    pub file_size: FieldState<u64>,
+    pub elevated: FieldState<bool>,
+    pub mitigations: FieldState<String>,
     pub virtual_bytes: FieldState<u64>,
     pub private_bytes: FieldState<u64>,
     pub compressed_bytes: FieldState<u64>,
@@ -252,6 +275,8 @@ pub struct SystemSample {
     pub core_kinds: Vec<CoreKind>,
     /// True when the platform reported performance levels for this host.
     pub core_kinds_resolved: bool,
+    /// Where the mapping came from, or why it is Unknown.
+    pub core_kind_source: String,
     pub cpu_brand: String,
     pub mem_total: u64,
     pub mem_used: u64,

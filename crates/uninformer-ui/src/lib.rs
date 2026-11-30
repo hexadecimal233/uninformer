@@ -1939,7 +1939,7 @@ const PROCESS_COLUMN_CATALOG: &[ColumnDef] = &[
     ColumnDef { id: "threads", label: "Threads", group: "Process", width: 58.0, right: true, default_visible: true },
     ColumnDef { id: "handles", label: "Handles / FDs", group: "Process", width: 82.0, right: true, default_visible: true },
     ColumnDef { id: "ports", label: "Ports / sockets", group: "Process", width: 92.0, right: true, default_visible: false },
-    ColumnDef { id: "memory", label: "Resident", group: "Memory", width: 84.0, right: true, default_visible: true },
+    ColumnDef { id: "memory", label: "Private bytes", group: "Memory", width: 92.0, right: true, default_visible: true },
     ColumnDef { id: "virtual", label: "Virtual", group: "Memory", width: 84.0, right: true, default_visible: false },
     ColumnDef { id: "private", label: "Private", group: "Memory", width: 84.0, right: true, default_visible: false },
     ColumnDef { id: "compressed", label: "Compressed", group: "Memory", width: 88.0, right: true, default_visible: false },
@@ -1959,6 +1959,41 @@ const PROCESS_COLUMN_CATALOG: &[ColumnDef] = &[
     ColumnDef { id: "energy", label: "Energy", group: "Power", width: 76.0, right: true, default_visible: false },
     ColumnDef { id: "cgroup", label: "cgroup", group: "Container", width: 190.0, right: false, default_visible: false },
     ColumnDef { id: "container", label: "Container", group: "Container", width: 118.0, right: false, default_visible: false },
+    ColumnDef { id: "description", label: "Description", group: "Image", width: 190.0, right: false, default_visible: false },
+    ColumnDef { id: "company", label: "Company / team", group: "Image", width: 170.0, right: false, default_visible: false },
+    ColumnDef { id: "version", label: "Version", group: "Image", width: 110.0, right: false, default_visible: false },
+    ColumnDef { id: "filename", label: "File name", group: "Image", width: 180.0, right: false, default_visible: false },
+    ColumnDef { id: "cpu-per-core", label: "CPU (per core)", group: "CPU", width: 100.0, right: true, default_visible: false },
+    ColumnDef { id: "cpu-kernel", label: "CPU kernel", group: "CPU", width: 84.0, right: true, default_visible: false },
+    ColumnDef { id: "cpu-user", label: "CPU user", group: "CPU", width: 78.0, right: true, default_visible: false },
+    ColumnDef { id: "working-set", label: "Working set", group: "Memory", width: 94.0, right: true, default_visible: true },
+    ColumnDef { id: "peak-working-set", label: "Peak working set", group: "Memory", width: 108.0, right: true, default_visible: false },
+    ColumnDef { id: "private-ws", label: "Private WS", group: "Memory", width: 92.0, right: true, default_visible: false },
+    ColumnDef { id: "peak-private", label: "Peak private", group: "Memory", width: 96.0, right: true, default_visible: false },
+    ColumnDef { id: "shared-ws", label: "Shared WS", group: "Memory", width: 92.0, right: true, default_visible: false },
+    ColumnDef { id: "peak-virtual", label: "Peak virtual", group: "Memory", width: 96.0, right: true, default_visible: false },
+    ColumnDef { id: "io-total-rate", label: "I/O total rate", group: "I/O", width: 100.0, right: true, default_visible: false },
+    ColumnDef { id: "io-total-bytes", label: "I/O total bytes", group: "I/O", width: 104.0, right: true, default_visible: false },
+    ColumnDef { id: "io-read-rate", label: "I/O read+other rate", group: "I/O", width: 118.0, right: true, default_visible: false },
+    ColumnDef { id: "io-write-rate", label: "I/O write rate", group: "I/O", width: 104.0, right: true, default_visible: false },
+    ColumnDef { id: "io-reads", label: "I/O reads", group: "I/O", width: 82.0, right: true, default_visible: false },
+    ColumnDef { id: "io-writes", label: "I/O writes", group: "I/O", width: 82.0, right: true, default_visible: false },
+    ColumnDef { id: "io-other-ops", label: "I/O other ops", group: "I/O", width: 92.0, right: true, default_visible: false },
+    ColumnDef { id: "io-other-bytes", label: "I/O other bytes", group: "I/O", width: 104.0, right: true, default_visible: false },
+    ColumnDef { id: "context-switches", label: "Context switches", group: "CPU", width: 110.0, right: true, default_visible: false },
+    ColumnDef { id: "cycles", label: "Cycles", group: "CPU", width: 100.0, right: true, default_visible: false },
+    ColumnDef { id: "bits", label: "Bits", group: "Image", width: 54.0, right: true, default_visible: false },
+    ColumnDef { id: "elevation", label: "Elevation", group: "Security", width: 76.0, right: false, default_visible: false },
+    ColumnDef { id: "mitigations", label: "Mitigations", group: "Security", width: 200.0, right: false, default_visible: false },
+    ColumnDef { id: "aslr", label: "ASLR", group: "Security", width: 64.0, right: false, default_visible: false },
+    ColumnDef { id: "virtualized", label: "Virtualized", group: "Container", width: 96.0, right: false, default_visible: false },
+    ColumnDef { id: "subprocesses", label: "Subprocesses", group: "Process", width: 90.0, right: true, default_visible: false },
+    ColumnDef { id: "pid-hex", label: "PID (hex)", group: "Process", width: 70.0, right: true, default_visible: false },
+    ColumnDef { id: "start-relative", label: "Start relative", group: "Process", width: 116.0, right: false, default_visible: false },
+    ColumnDef { id: "short-user", label: "User (short)", group: "Process", width: 92.0, right: false, default_visible: false },
+    ColumnDef { id: "services", label: "Services / unit", group: "Process", width: 180.0, right: false, default_visible: false },
+    ColumnDef { id: "file-modified", label: "File modified", group: "Image", width: 118.0, right: false, default_visible: false },
+    ColumnDef { id: "file-size", label: "File size", group: "Image", width: 84.0, right: true, default_visible: false },
 ];
 
 fn column_def(id: &str) -> Option<&'static ColumnDef> {
@@ -2110,6 +2145,108 @@ fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
         "energy" => UiCell::state(&record.energy_nj, Tone::Muted).formatted_energy(),
         "cgroup" => UiCell::state(&record.cgroup, Tone::Muted),
         "container" => UiCell::state(&record.container, Tone::Muted),
+        "description" => UiCell::state(&record.description, Tone::Muted),
+        "company" => UiCell::state(&record.company, Tone::Muted),
+        "version" => UiCell::state(&record.version, Tone::Muted),
+        "filename" => match &record.exe {
+            FieldState::Value(path) => UiCell::text(
+                std::path::Path::new(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone()),
+                Tone::Muted,
+            ),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "cpu-per-core" => UiCell::text(format!("{:.1}%", record.cpu_per_core_percent), Tone::Muted),
+        "cpu-kernel" => {
+            let ratio = if record.cpu_time_ns > 0 {
+                record.system_time_ns as f32 / record.cpu_time_ns as f32
+            } else {
+                0.0
+            };
+            UiCell::text(format!("{:.1}%", record.cpu_percent * ratio), Tone::Muted)
+        }
+        "cpu-user" => {
+            let ratio = if record.cpu_time_ns > 0 {
+                record.user_time_ns as f32 / record.cpu_time_ns as f32
+            } else {
+                0.0
+            };
+            UiCell::text(format!("{:.1}%", record.cpu_percent * ratio), Tone::Muted)
+        }
+        "working-set" => field_bytes_cell(&record.resident_bytes),
+        "peak-working-set" => field_bytes_cell(&record.peak_resident_bytes),
+        "private-ws" => field_bytes_cell(&record.private_bytes),
+        "peak-private" => field_bytes_cell(&record.private_peak_bytes),
+        "shared-ws" => field_bytes_cell(&record.shared_bytes),
+        "peak-virtual" => match &record.virtual_bytes {
+            FieldState::Value(value) => UiCell::text(format_bytes(*value), Tone::Muted),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "io-total-rate" => UiCell::text(
+            format_rate((record.disk_read_bps + record.disk_write_bps) as f64),
+            Tone::Muted,
+        ),
+        "io-total-bytes" => UiCell::text(
+            format_bytes(record.io_read_bytes.saturating_add(record.io_write_bytes)),
+            Tone::Muted,
+        ),
+        "io-read-rate" => UiCell::text(format_rate(record.disk_read_bps as f64), Tone::Muted),
+        "io-write-rate" => UiCell::text(format_rate(record.disk_write_bps as f64), Tone::Muted),
+        "io-reads" => UiCell::state(&record.io_read_ops, Tone::Muted),
+        "io-writes" => UiCell::state(&record.io_write_ops, Tone::Muted),
+        "io-other-ops" => UiCell::state(&record.io_other_ops, Tone::Muted),
+        "io-other-bytes" => field_bytes_cell(&record.io_other_bytes),
+        "context-switches" => UiCell::state(&record.context_switches, Tone::Muted),
+        "cycles" => UiCell::state(&record.cycles, Tone::Muted),
+        "bits" => match &record.arch {
+            FieldState::Value(arch) => {
+                let bits = if arch.label.contains("64") { 64 } else { 32 };
+                UiCell::text(bits.to_string(), Tone::Muted)
+            }
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "elevation" => match &record.elevated {
+            FieldState::Value(true) => UiCell::text("Elevated", Tone::Accent),
+            FieldState::Value(false) => UiCell::text("Limited", Tone::Muted),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "mitigations" => UiCell::state(&record.mitigations, Tone::Muted),
+        "aslr" => match &record.arch {
+            FieldState::Value(_) => unavailable("ASLR flags are not decoded from the image header"),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "virtualized" => UiCell::state(&record.container, Tone::Muted),
+        "subprocesses" => UiCell::text(String::new(), Tone::Muted),
+        "pid-hex" => UiCell::text(format!("{:x}", record.key.pid), Tone::Muted),
+        "start-relative" => UiCell::text(
+            format!("{} ago", format_uptime(now_secs.saturating_sub(record.start_time_secs))),
+            Tone::Muted,
+        ),
+        "short-user" => UiCell::text(
+            record.user.rsplit('\\').next().unwrap_or(&record.user).to_string(),
+            Tone::Muted,
+        ),
+        "services" => {
+            let value = match (&record.launchd_label, &record.systemd_unit) {
+                (FieldState::Value(label), _) => Some(label.clone()),
+                (_, FieldState::Value(unit)) => Some(unit.clone()),
+                _ => None,
+            };
+            match value {
+                Some(value) => UiCell::text(value, Tone::Muted),
+                None => unavailable("No launchd job or systemd unit"),
+            }
+        }
+        "file-modified" => match &record.file_modified_secs {
+            FieldState::Value(secs) => UiCell::text(format_epoch_short(*secs), Tone::Muted),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "file-size" => match &record.file_size {
+            FieldState::Value(size) => UiCell::text(format_bytes(*size), Tone::Muted),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
         _ => UiCell::text(String::new(), Tone::Muted),
     }
 }
@@ -2174,6 +2311,18 @@ fn build_process_page(shell: &Shell) -> PageData {
                 cell.spark = Some(history.clone());
             }
         }
+        if let Some(sub_index) = column_index("subprocesses") {
+            let count = shell
+                .process
+                .table
+                .rows
+                .iter()
+                .filter(|child| child.ppid == record.key.pid)
+                .count();
+            if let Some(cell) = cells.get_mut(sub_index) {
+                *cell = UiCell::text(count.to_string(), Tone::Muted);
+            }
+        }
         let selected = shell.selected.contains(&target.id);
         rows.push(UiRow {
             target,
@@ -2225,6 +2374,18 @@ fn state_tone(state: uninformer_model::ProcessState) -> Tone {
         uninformer_model::ProcessState::Stopped => Tone::Warning,
         uninformer_model::ProcessState::Zombie => Tone::Danger,
         uninformer_model::ProcessState::Idle | uninformer_model::ProcessState::Unknown => Tone::Muted,
+    }
+}
+
+fn field_bytes_cell(value: &FieldState<u64>) -> UiCell {
+    match value {
+        FieldState::Value(bytes) => UiCell::text(format_bytes(*bytes), Tone::Muted),
+        FieldState::Unavailable(reason) => UiCell {
+            text: String::new(),
+            tone: Tone::Muted,
+            spark: None,
+            tooltip: Some(reason.clone()),
+        },
     }
 }
 
@@ -6365,10 +6526,15 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             ("Load".into(), format!("{:.2} {:.2} {:.2}", sample.load1, sample.load5, sample.load15)),
             ("Logical cores".into(), sample.per_core.len().to_string()),
             (
+                "Core mapping".into(),
+                sample.core_kind_source.clone(),
+            ),
+            (
                 "Core kinds".into(),
                 if sample.core_kinds_resolved {
                     format!(
-                        "{} performance + {} efficiency",
+                        "{} super + {} performance + {} efficiency",
+                        sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Super).count(),
                         sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Performance).count(),
                         sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Efficiency).count()
                     )
@@ -6758,6 +6924,11 @@ fn per_core_strip(
         .h(px(30.0))
         .flex_shrink_0()
         .overflow_hidden();
+    let super_count = sample
+        .core_kinds
+        .iter()
+        .filter(|kind| **kind == CoreKind::Super)
+        .count();
     let performance = sample
         .core_kinds
         .iter()
@@ -6771,7 +6942,12 @@ fn per_core_strip(
     let label = if !sample.core_kinds_resolved {
         "Cores (kind unknown)".to_string()
     } else {
-        format!("Cores {performance}P + {efficiency}E")
+        let super_part = if super_count > 0 {
+            format!("{super_count}S + ")
+        } else {
+            String::new()
+        };
+        format!("Cores {super_part}{performance}P + {efficiency}E")
     };
     strip = strip.child(
         div()
@@ -6796,6 +6972,7 @@ fn per_core_strip(
         };
         let percent_value = *percent;
         let kind_color = match kind {
+            CoreKind::Super => theme.danger,
             CoreKind::Performance => theme.accent,
             CoreKind::Efficiency => theme.muted_foreground,
             CoreKind::Unknown => theme.border,
