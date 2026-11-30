@@ -7461,6 +7461,7 @@ version = "0.1.0"
 name = "uninformer-platform"
 version = "0.1.0"
 dependencies = [
+ "uninformer-ipc",
  "uninformer-model",
 ]
 
@@ -7471,6 +7472,7 @@ dependencies = [
  "libc",
  "nvml-wrapper",
  "udev",
+ "uninformer-ipc",
  "uninformer-model",
  "uninformer-platform",
  "zbus 5.19.0",
@@ -7483,6 +7485,7 @@ dependencies = [
  "libc",
  "objc2-core-foundation",
  "objc2-io-kit",
+ "uninformer-ipc",
  "uninformer-model",
  "uninformer-platform",
 ]
@@ -7515,6 +7518,7 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "libc",
+ "uninformer-ipc",
  "uninformer-model",
  "uninformer-sampler",
  "uninformer-tray",

@@ -35,11 +35,11 @@ impl LinuxPlatform {
     /// Systemd unit operations exposed to the UI. There is no trait method in
     /// the platform boundary yet, so this is an inherent API.
     pub fn service_action(&self, label: &str, action: &str, value: Option<&str>) -> Result<(), String> {
-        systemd_action(label, action, value)
+        systemd_action(label, action, value, uninformer_ipc::ServiceScope::System)
     }
 
     pub fn systemd_available(&self) -> bool {
-        systemd_connection().is_ok()
+        systemd_connection(uninformer_ipc::ServiceScope::System).is_ok()
     }
 
     /// `GetUnit` + `GetAll` for one unit, exposed as raw key/values.
@@ -57,6 +57,22 @@ impl Default for LinuxPlatform {
 impl Platform for LinuxPlatform {
     fn name(&self) -> &'static str {
         "Linux"
+    }
+
+    fn service_action(
+        &self,
+        action: uninformer_ipc::ServiceAction,
+        name: &str,
+        scope: uninformer_ipc::ServiceScope,
+    ) -> Result<(), String> {
+        let action = match action {
+            uninformer_ipc::ServiceAction::Start => "start",
+            uninformer_ipc::ServiceAction::Stop => "stop",
+            uninformer_ipc::ServiceAction::Restart => "restart",
+            uninformer_ipc::ServiceAction::Enable | uninformer_ipc::ServiceAction::Load => "enable",
+            uninformer_ipc::ServiceAction::Disable | uninformer_ipc::ServiceAction::Unload => "disable",
+        };
+        systemd_action(name, action, None, scope)
     }
 
     fn capabilities(&self) -> CapabilitySet {
@@ -318,6 +334,7 @@ impl LinuxProcessSource {
                 user_time_ns: ticks_to_ns(stat.utime, self.clock_ticks),
                 system_time_ns: ticks_to_ns(stat.stime, self.clock_ticks),
                 memory_bytes: memory,
+                memory_unavailable: None,
                 resident_bytes: FieldState::Value(memory),
                 peak_resident_bytes: FieldState::Value(status.vm_hwm),
                 private_peak_bytes: FieldState::Unavailable(
@@ -1755,13 +1772,17 @@ fn parse_unix_diag(bytes: &[u8]) -> Vec<crate::parsers::DiagFlow> {
 
 // ── Systemd services ───────────────────────────────────────────────────────
 
-fn systemd_connection() -> Result<zbus::blocking::Connection, String> {
-    zbus::blocking::Connection::system()
+fn systemd_connection(scope: uninformer_ipc::ServiceScope) -> Result<zbus::blocking::Connection, String> {
+    let result = match scope {
+        uninformer_ipc::ServiceScope::User => zbus::blocking::Connection::session(),
+        uninformer_ipc::ServiceScope::System => zbus::blocking::Connection::system(),
+    };
+    result
         .map_err(|err| format!("systemd D-Bus unavailable: {err}"))
 }
 
-fn systemd_manager() -> Result<zbus::blocking::Proxy<'static>, String> {
-    let connection = systemd_connection()?;
+fn systemd_manager(scope: uninformer_ipc::ServiceScope) -> Result<zbus::blocking::Proxy<'static>, String> {
+    let connection = systemd_connection(scope)?;
     zbus::blocking::Proxy::new(
         &connection,
         "org.freedesktop.systemd1",
@@ -1785,7 +1806,7 @@ type SystemdUnitTuple = (
 );
 
 fn list_systemd_units() -> Result<Vec<ServiceRecord>, String> {
-    let manager = systemd_manager()?;
+    let manager = systemd_manager(uninformer_ipc::ServiceScope::System)?;
     // Keep the connection alive for the proxy call; Proxy holds its own Arc.
     let units: Vec<SystemdUnitTuple> = manager
         .call("ListUnits", &())
@@ -1816,7 +1837,7 @@ fn list_systemd_units() -> Result<Vec<ServiceRecord>, String> {
 }
 
 fn systemd_unit_properties(label: &str) -> Result<Vec<SourceKeyValue>, String> {
-    let connection = systemd_connection()?;
+    let connection = systemd_connection(uninformer_ipc::ServiceScope::System)?;
     let manager = zbus::blocking::Proxy::new(
         &connection,
         "org.freedesktop.systemd1",
@@ -1847,8 +1868,8 @@ fn systemd_unit_properties(label: &str) -> Result<Vec<SourceKeyValue>, String> {
         .collect())
 }
 
-fn systemd_action(label: &str, action: &str, value: Option<&str>) -> Result<(), String> {
-    let manager = systemd_manager()?;
+fn systemd_action(label: &str, action: &str, value: Option<&str>, scope: uninformer_ipc::ServiceScope) -> Result<(), String> {
+    let manager = systemd_manager(scope)?;
     match action {
         "start" | "stop" | "restart" => {
             let method = match action {

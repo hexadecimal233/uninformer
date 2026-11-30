@@ -5470,50 +5470,57 @@ fn service_action(this: &mut Shell, target: &RowTarget, action: &str, cx: &mut C
         this.set_notice("No service is associated with this row", Tone::Muted, cx);
         return;
     };
-    let helper = this.stores.helper.load_full();
-    if !helper.can("LaunchdSystem") {
-        let reason = helper
-            .capability("LaunchdSystem")
-            .map(|cap| cap.detail.clone())
-            .filter(|detail| !detail.is_empty())
-            .unwrap_or_else(|| helper.remedy.clone());
-        this.set_notice(
-            format!(
-                "{label}: service actions need the helper ({}): {}",
-                helper.state.label(),
-                reason
-            ),
-            Tone::Warning,
-            cx,
-        );
-        return;
-    }
-    let Some(ops) = this.stores.helper_ops.load().as_ref().clone() else {
-        this.set_notice(
-            format!("{label}: helper is connected but not callable"),
-            Tone::Warning,
-            cx,
-        );
-        return;
+    let system = this
+        .stores
+        .services
+        .load()
+        .services
+        .iter()
+        .find(|service| service.label == label)
+        .is_some_and(|service| {
+            service.domain.eq_ignore_ascii_case("system")
+                || service.service_type.to_lowercase().contains("daemon")
+        });
+    let typed = match action {
+        "start" => uninformer_ipc::ServiceAction::Start,
+        "stop" => uninformer_ipc::ServiceAction::Stop,
+        "restart" => uninformer_ipc::ServiceAction::Restart,
+        "load" => uninformer_ipc::ServiceAction::Load,
+        "unload" => uninformer_ipc::ServiceAction::Unload,
+        _ => {
+            this.set_notice(format!("Unknown service action: {action}"), Tone::Danger, cx);
+            return;
+        }
     };
     this.set_notice(format!("{label}: {action} requested"), Tone::Muted, cx);
-    let result = if action == "restart" {
-        ops.launchd_action("stop", &label)
-            .and_then(|_| ops.launchd_action("start", &label))
+    let result = if system {
+        let helper = this.stores.helper.load_full();
+        if !helper.can("LaunchdSystem") && !helper.can("ServiceAction") {
+            let reason = helper
+                .capability("LaunchdSystem")
+                .or_else(|| helper.capability("ServiceAction"))
+                .map(|cap| cap.detail.clone())
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or_else(|| helper.remedy.clone());
+            Err(format!(
+                "system service needs the helper ({}): {}",
+                helper.state.label(),
+                reason
+            ))
+        } else if let Some(ops) = this.stores.helper_ops.load().as_ref().clone() {
+            ops.service_action(action, &label, true)
+        } else {
+            Err("helper is connected but not callable".to_string())
+        }
     } else {
-        ops.launchd_action(action, &label)
+        this.stores.platform.service_action(
+            typed,
+            &label,
+            uninformer_ipc::ServiceScope::User,
+        )
     };
     match result {
-        Ok(status) if status == 0 => this.set_notice(
-            format!("{label}: {action} completed via helper"),
-            Tone::Success,
-            cx,
-        ),
-        Ok(status) => this.set_notice(
-            format!("{label}: helper returned status {status} for {action}"),
-            Tone::Danger,
-            cx,
-        ),
+        Ok(()) => this.set_notice(format!("{label}: {action} completed"), Tone::Success, cx),
         Err(error) => this.set_notice(format!("{label}: {action} denied: {error}"), Tone::Danger, cx),
     }
 }

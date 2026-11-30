@@ -63,6 +63,17 @@ pub trait Platform: Send + Sync + 'static {
     /// columns must not trigger executable scans.
     fn set_signature_checks(&self, _enabled: bool) {}
 
+    /// Typed service action. User-scope actions must run in the user session;
+    /// system scope may be unsupported here and routed through the helper.
+    fn service_action(
+        &self,
+        _action: uninformer_ipc::ServiceAction,
+        _name: &str,
+        _scope: uninformer_ipc::ServiceScope,
+    ) -> Result<(), String> {
+        Err("Service actions are not implemented on this platform".to_string())
+    }
+
     fn process_action(
         &self,
         _key: uninformer_model::ProcessKey,

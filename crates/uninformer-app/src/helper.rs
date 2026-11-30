@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use uninformer_ipc::{
-    connect_default, connect_default_with_capabilities, CapabilityState, HelperCapabilities,
-    HelperClient, LaunchdAction, OpCapability, PrivilegedOp, RequestOp, ResponseOp, SmartInfo,
+    CapabilityState, DefaultWorker, HelperCapabilities, HelperClient, HelperWorker, LaunchdAction,
+    OpCapability, PrivilegedOp, RequestOp, ResponseOp, ServiceAction, ServiceScope, SmartInfo,
 };
 use uninformer_model::{
     FieldState, ProcessState, ThreadRecord,
@@ -27,11 +27,13 @@ pub trait HelperBackend: Send + 'static {
     fn connect(&mut self) -> Result<HelperCapabilities, String>;
 }
 
-struct SystemBackend;
+struct SystemBackend {
+    worker: Option<Arc<DefaultWorker>>,
+}
 
 impl SystemBackend {
-    fn new() -> Self {
-        Self
+    fn new(worker: Option<Arc<DefaultWorker>>) -> Self {
+        Self { worker }
     }
 }
 
@@ -77,8 +79,11 @@ impl HelperBackend for SystemBackend {
     }
 
     fn connect(&mut self) -> Result<HelperCapabilities, String> {
-        match connect_default_with_capabilities() {
-            Ok((_client, caps)) => Ok(caps),
+        let worker = self.worker.as_ref().ok_or("helper worker is unavailable")?;
+        match worker.call_default(RequestOp::Capabilities) {
+            Ok(ResponseOp::Capabilities { capabilities }) => Ok(capabilities),
+            Ok(ResponseOp::Error { code, message }) => Err(format!("{code:?}: {message}")),
+            Ok(other) => Err(format!("unexpected capabilities response: {other:?}")),
             Err(err) => Err(err.to_string()),
         }
     }
@@ -86,11 +91,12 @@ impl HelperBackend for SystemBackend {
 
 struct PrivilegedHandle {
     connected: std::sync::atomic::AtomicBool,
+    worker: Option<Arc<DefaultWorker>>,
 }
 
-fn call(op: RequestOp) -> Result<ResponseOp, String> {
-    let mut client = connect_default().map_err(|err| err.to_string())?;
-    client.call(op).map_err(|err| err.to_string())
+fn call(worker: &Option<Arc<DefaultWorker>>, op: RequestOp) -> Result<ResponseOp, String> {
+    let worker = worker.as_ref().ok_or("helper worker is unavailable")?;
+    worker.call_default(op).map_err(|err| err.to_string())
 }
 
 impl PrivilegedHandle {
@@ -104,7 +110,7 @@ impl HelperOps for PrivilegedHandle {
         if !self.ready() {
             return Err("helper is not connected".to_string());
         }
-        match call(RequestOp::TaskThreads { pid, start_time: start })? {
+        match call(&self.worker, RequestOp::TaskThreads { pid, start_time: start })? {
             ResponseOp::Threads(threads) => Ok(threads
                 .into_iter()
                 .map(|thread| ThreadRecord {
@@ -130,7 +136,7 @@ impl HelperOps for PrivilegedHandle {
         if !self.ready() {
             return Err("helper is not connected".to_string());
         }
-        match call(RequestOp::TaskPort { pid, start_time: start })? {
+        match call(&self.worker, RequestOp::TaskPort { pid, start_time: start })? {
             ResponseOp::TaskInfo(info) => Ok(HelperTaskSample {
                 user_time_ns: info.user_time_ns,
                 system_time_ns: info.system_time_ns,
@@ -149,7 +155,7 @@ impl HelperOps for PrivilegedHandle {
             return Err("helper is not connected".to_string());
         }
         let device = device.trim_start_matches("/dev/");
-        match call(RequestOp::SmartRead { device: device.to_string() })? {
+        match call(&self.worker, RequestOp::SmartRead { device: device.to_string() })? {
             ResponseOp::Smart(info) => Ok(format_smart(&info)),
             ResponseOp::Error { message, .. } => Err(message),
             other => Err(format!("unexpected SMART response: {other:?}")),
@@ -160,10 +166,30 @@ impl HelperOps for PrivilegedHandle {
         if !self.ready() {
             return Err("helper is not connected".to_string());
         }
-        match call(RequestOp::SmcWrite { key: key.to_string(), data: data.to_vec() })? {
+        match call(&self.worker, RequestOp::SmcWrite { key: key.to_string(), data: data.to_vec() })? {
             ResponseOp::SmcWritten { .. } => Ok(()),
             ResponseOp::Error { message, .. } => Err(message),
             other => Err(format!("unexpected SMC response: {other:?}")),
+        }
+    }
+
+    fn service_action(&self, action: &str, name: &str, system: bool) -> Result<(), String> {
+        if !self.ready() {
+            return Err("helper is not connected".to_string());
+        }
+        let action = match action {
+            "start" => ServiceAction::Start,
+            "stop" => ServiceAction::Stop,
+            "restart" => ServiceAction::Restart,
+            "load" => ServiceAction::Load,
+            "unload" => ServiceAction::Unload,
+            other => return Err(format!("unknown service action: {other}")),
+        };
+        let scope = if system { ServiceScope::System } else { ServiceScope::User };
+        match call(&self.worker, RequestOp::ServiceAction { action, name: name.to_string(), scope })? {
+            ResponseOp::ServiceActionDone { .. } => Ok(()),
+            ResponseOp::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected service action response: {other:?}")),
         }
     }
 
@@ -178,7 +204,7 @@ impl HelperOps for PrivilegedHandle {
             "unload" => LaunchdAction::Unload,
             other => return Err(format!("unknown launchd action: {other}")),
         };
-        match call(RequestOp::LaunchdAction { action, label: label.to_string() })? {
+        match call(&self.worker, RequestOp::LaunchdAction { action, label: label.to_string() })? {
             ResponseOp::LaunchdAction { status, .. } => Ok(status),
             ResponseOp::Error { message, .. } => Err(message),
             other => Err(format!("unexpected launchd response: {other:?}")),
@@ -360,9 +386,11 @@ fn refresh(backend: &mut dyn HelperBackend, store: &Arc<Stores>, ops: &Privilege
 
 pub fn spawn(store: Arc<Stores>) -> Sender<HelperAction> {
     let (sender, receiver) = mpsc::channel();
-    let backend = SystemBackend::new();
+    let worker = HelperWorker::connect_default(32).ok().map(Arc::new);
+    let backend = SystemBackend::new(worker.clone());
     let ops = Arc::new(PrivilegedHandle {
         connected: std::sync::atomic::AtomicBool::new(false),
+        worker,
     });
     let run_ops = ops.clone();
     let ops_store = store.clone();

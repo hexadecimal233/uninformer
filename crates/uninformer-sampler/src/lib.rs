@@ -33,6 +33,7 @@ pub trait HelperOps: Send + Sync {
     fn smart(&self, device: &str) -> Result<String, String>;
     fn smc_write(&self, key: &str, data: &[u8]) -> Result<(), String>;
     fn launchd_action(&self, action: &str, label: &str) -> Result<i32, String>;
+    fn service_action(&self, action: &str, name: &str, system: bool) -> Result<(), String>;
 }
 
 static INTERVAL_MS: AtomicU64 = AtomicU64::new(5000);
@@ -778,6 +779,9 @@ mod helper_fallback_tests {
         }
         fn launchd_action(&self, _action: &str, _label: &str) -> Result<i32, String> {
             Ok(0)
+        }
+        fn service_action(&self, _action: &str, _name: &str, _system: bool) -> Result<(), String> {
+            Ok(())
         }
     }
 

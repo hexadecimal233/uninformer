@@ -668,6 +668,9 @@ type LaunchIterator = extern "C" fn(LaunchData, *const libc::c_char, *mut libc::
 unsafe extern "C" {
     fn launch_msg(request: LaunchData) -> LaunchData;
     fn launch_data_new_string(value: *const libc::c_char) -> LaunchData;
+    fn launch_data_alloc(kind: i32) -> LaunchData;
+    fn launch_data_dict_insert(data: LaunchData, value: LaunchData, key: *const libc::c_char) -> bool;
+    fn launch_data_get_errno(data: LaunchData) -> i32;
     fn launch_data_get_type(value: LaunchData) -> i32;
     fn launch_data_dict_iterate(
         dictionary: LaunchData,
@@ -747,6 +750,18 @@ impl Platform for MacPlatform {
 
     fn set_signature_checks(&self, enabled: bool) {
         SIGNATURE_CHECKS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn service_action(
+        &self,
+        action: uninformer_ipc::ServiceAction,
+        name: &str,
+        scope: uninformer_ipc::ServiceScope,
+    ) -> Result<(), String> {
+        if scope != uninformer_ipc::ServiceScope::User {
+            return Err("system services must be routed through the privileged helper".to_string());
+        }
+        launchd_user_service_action(action, name)
     }
 
     fn process_action(&self, key: ProcessKey, action: ProcessAction) -> Result<(), String> {
@@ -2654,6 +2669,60 @@ extern "C" fn collect_launch_job(
             session,
         });
     }
+}
+
+fn launchd_user_service_action(
+    action: uninformer_ipc::ServiceAction,
+    label: &str,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    const LAUNCH_DATA_DICTIONARY: i32 = 2;
+    if label.is_empty() || label.len() > 512 {
+        return Err("invalid launchd label".to_string());
+    }
+    let key = match action {
+        uninformer_ipc::ServiceAction::Start => "StartJob",
+        uninformer_ipc::ServiceAction::Stop => "StopJob",
+        uninformer_ipc::ServiceAction::Load => "Load",
+        uninformer_ipc::ServiceAction::Unload => "Unload",
+        uninformer_ipc::ServiceAction::Restart => {
+            launchd_user_service_action(uninformer_ipc::ServiceAction::Stop, label)?;
+            return launchd_user_service_action(uninformer_ipc::ServiceAction::Start, label);
+        }
+        uninformer_ipc::ServiceAction::Enable | uninformer_ipc::ServiceAction::Disable => {
+            return Err("Enable/Disable are systemd-only actions".to_string());
+        }
+    };
+    let key_c = CString::new(key).map_err(|_| "invalid launchd action".to_string())?;
+    let label_c = CString::new(label).map_err(|_| "invalid launchd label".to_string())?;
+    unsafe {
+        let request = launch_data_alloc(LAUNCH_DATA_DICTIONARY);
+        if request.is_null() {
+            return Err("launch_data_alloc failed".to_string());
+        }
+        let type_value = launch_data_new_string(key_c.as_ptr());
+        let handle_value = launch_data_new_string(label_c.as_ptr());
+        if type_value.is_null()
+            || handle_value.is_null()
+            || !launch_data_dict_insert(request, type_value, c"type".as_ptr())
+            || !launch_data_dict_insert(request, handle_value, c"handle".as_ptr())
+        {
+            launch_data_free(request);
+            return Err("launchd request construction failed".to_string());
+        }
+        let response = launch_msg(request);
+        if response.is_null() {
+            launch_data_free(request);
+            return Err(format!("launch_msg({key}, {label}) returned NULL"));
+        }
+        let errno = launch_data_get_errno(response);
+        launch_data_free(response);
+        launch_data_free(request);
+        if errno != 0 {
+            return Err(format!("launch_msg({key}, {label}) errno={errno}"));
+        }
+    }
+    Ok(())
 }
 
 fn launchd_jobs() -> Result<Vec<LaunchJob>, String> {

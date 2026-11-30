@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 uninformer-model.workspace = true
+uninformer-ipc.workspace = true
 

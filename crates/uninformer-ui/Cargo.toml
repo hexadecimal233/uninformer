@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 uninformer-model.workspace = true
+uninformer-ipc.workspace = true
 uninformer-sampler.workspace = true
 uninformer-tray.workspace = true
 gpui-kit.workspace = true
