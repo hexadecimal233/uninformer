@@ -2014,10 +2014,12 @@ fn kinfo_row(pid: i32) -> Option<PsRow> {
         let bytes: [u8; 8] = buffer[offset..offset + 8].try_into().unwrap_or([0; 8]);
         i64::from_le_bytes(bytes)
     };
-    let comm = String::from_utf8_lossy(&buffer[243..259])
-        .trim_end_matches('\0')
-        .trim()
-        .to_string();
+    let comm_bytes = &buffer[243..259];
+    let comm_end = comm_bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(comm_bytes.len());
+    let comm = String::from_utf8_lossy(&comm_bytes[..comm_end]).trim().to_string();
     Some(PsRow {
         ppid: i32_at(560).max(0) as u32,
         pgid: i32_at(564).max(0) as u32,
@@ -5336,6 +5338,11 @@ mod live_process_tests {
             .expect("launchd PID 1 must be present even when proc_pidinfo is denied");
         assert_eq!(launchd.uid, 0, "launchd must be root");
         assert_eq!(launchd.user, "root", "launchd user must resolve to root");
+        assert!(
+            launchd.name.ends_with("launchd") && launchd.name.len() <= "/sbin/launchd".len(),
+            "PID 1 name must not concatenate adjacent kernel fields: {}",
+            launchd.name
+        );
 
         let me = unsafe { libc::geteuid() };
         let mine = rows

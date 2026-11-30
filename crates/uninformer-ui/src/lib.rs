@@ -625,6 +625,8 @@ fn load_settings() -> UiSettings {
             "decimal_units" => settings.decimal_units = value.trim() == "true",
             "density" => settings.density = if value.trim() == "compact" { "compact".into() } else { "normal".into() },
             "font_size" => settings.font_size = value.trim().parse().unwrap_or(12).clamp(10, 14),
+            "rule_intensity" => settings.rule_intensity = RuleIntensity::from_key(value.trim()),
+            "process_cpu_graph" => settings.process_cpu_graph = value.trim() == "true",
             "statistics_rail_width" => {
                 settings.statistics_rail_width = value
                     .trim()
@@ -1739,6 +1741,9 @@ impl Shell {
                         .child("–"),
                 );
         } else if let Some(values) = &cell.spark {
+            if std::env::var_os("UNINFORMER_SPARK_DIAG").is_some() {
+                eprintln!("spark-diag render column={} len={}", column.id, values.len());
+            }
             let values = values.clone();
             let last = values.last().copied().unwrap_or(0.0);
             let max = values.iter().copied().fold(1.0f32, f32::max).max(1.0);
@@ -1768,7 +1773,8 @@ impl Shell {
                         let _ = window.paint_path(path, theme.success);
                     }
                 },
-            );
+            )
+            .size_full();
             element = element
                 .child(div().w(px(30.0)).h(px(14.0)).flex_shrink_0().child(spark))
                 .child(
@@ -1896,7 +1902,6 @@ impl Shell {
                 self.run_open = false;
                 self.view_menu_open = false;
                 self.columns_open = false;
-                self.confirm = None;
                 cx.notify();
             }
             "r" if event.keystroke.modifiers.platform => {
@@ -2444,7 +2449,14 @@ fn build_process_page(shell: &Shell) -> PageData {
                         .spark_history
                         .get(&record.key)
                         .map(|values| values.iter().copied().collect());
-
+                    if std::env::var_os("UNINFORMER_SPARK_DIAG").is_some() {
+                        eprintln!(
+                            "spark-assign pid={} history={} spark={:?}",
+                            record.key.pid,
+                            shell.spark_history.get(&record.key).map(|v| v.len()).unwrap_or(0),
+                            cell.spark.as_ref().map(|v| v.len())
+                        );
+                    }
                 }
             }
         }
@@ -8695,7 +8707,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         }
         items.push(StatsItem {
             id: format!("npu:{}", device.name),
-            title: "NPU 0".to_string(),
+            title: format!("NPU {}", device.name),
             subtitle: device
                 .cores
                 .map(|cores| format!("{cores} cores"))
@@ -9162,7 +9174,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         }
         items.push(StatsItem {
             id: format!("disk:{}", disk.device),
-            title: format!("Disk {index}"),
+            title: format!("Disk {}", disk.device),
             subtitle: format_byte_field(&disk.total_bytes),
             series,
             percent: false,
@@ -9187,10 +9199,10 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         };
         items.push(StatsItem {
             id: format!("net:{}", interface.name),
-            title: if interface.kind.is_empty() {
+            title: if interface.kind.is_empty() || interface.kind == interface.name {
                 interface.name.clone()
             } else {
-                interface.kind.clone()
+                format!("{} {}", interface.kind, interface.name)
             },
             subtitle: interface.name.clone(),
             series,
