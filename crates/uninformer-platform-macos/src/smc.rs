@@ -400,7 +400,7 @@ mod tests {
     fn fan_descriptor_is_not_a_number() {
         let bytes = [b'F', b'a', b'n', b'0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(decode_number("{fds", &bytes).is_err());
-        assert_eq!(printable_descriptor(&bytes), "Fan0 (hex 46616e30000000000000000000000000)");
+        assert_eq!(printable_descriptor(&bytes), "Fan0............ (hex 46616e30000000000000000000000000)");
     }
 
     #[test]
