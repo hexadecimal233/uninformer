@@ -552,6 +552,10 @@ pub enum IpcError {
     Codec(String),
     Protocol(String),
     Remote { code: ErrorCode, message: String },
+    HelperUnavailable(String),
+    HelperNotApproved(String),
+    PermissionDenied(String),
+    Timeout { operation: String, ms: u32 },
 }
 
 impl std::fmt::Display for IpcError {
@@ -563,6 +567,12 @@ impl std::fmt::Display for IpcError {
             Self::Codec(err) => write!(f, "codec: {err}"),
             Self::Protocol(err) => write!(f, "protocol: {err}"),
             Self::Remote { code, message } => write!(f, "{code:?}: {message}"),
+            Self::HelperUnavailable(reason) => write!(f, "helper unavailable: {reason}"),
+            Self::HelperNotApproved(reason) => write!(f, "helper requires approval: {reason}"),
+            Self::PermissionDenied(reason) => write!(f, "helper permission denied: {reason}"),
+            Self::Timeout { operation, ms } => {
+                write!(f, "{operation} timed out after {ms} ms")
+            }
         }
     }
 }
@@ -1264,5 +1274,124 @@ mod tests {
         }
         drop(client);
         let _ = server.join().unwrap();
+    }
+}
+
+// ── Default helper client ──────────────────────────────────────────────────
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+pub mod macos_xpc;
+#[cfg(target_os = "linux")]
+pub mod linux_uds;
+
+#[cfg(target_os = "macos")]
+pub type DefaultTransport = macos_xpc::XpcTransport;
+#[cfg(target_os = "linux")]
+pub type DefaultTransport = linux_uds::UnixTransport;
+
+pub type DefaultClient = FramedClient<DefaultTransport>;
+
+/// Connect to the installed helper, complete the Hello handshake and fetch
+/// capabilities. The returned client already completed the use-only handshake.
+pub fn connect_default_with_capabilities(
+) -> IpcResult<(DefaultClient, HelperCapabilities)> {
+    let transport = DefaultTransport::connect(DEFAULT_CONNECT_TIMEOUT)?;
+    let mut client = FramedClient::new(transport);
+    let capabilities = map_handshake(client.handshake())?;
+    Ok((client, capabilities))
+}
+
+/// Connect to the installed helper and complete the Hello handshake.
+pub fn connect_default() -> IpcResult<DefaultClient> {
+    connect_default_with_capabilities().map(|(client, _)| client)
+}
+
+fn map_handshake(result: IpcResult<HelperCapabilities>) -> IpcResult<HelperCapabilities> {
+    match result {
+        Ok(capabilities) => Ok(capabilities),
+        Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            Err(IpcError::Timeout {
+                operation: "helper handshake".to_string(),
+                ms: DEFAULT_CONNECT_TIMEOUT.as_millis() as u32,
+            })
+        }
+        Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(IpcError::PermissionDenied(error.to_string()))
+        }
+        Err(IpcError::Io(error)) => {
+            let text = error.to_string();
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("approval") || lower.contains("not approved") {
+                Err(IpcError::HelperNotApproved(text))
+            } else if lower.contains("permission") || lower.contains("denied") {
+                Err(IpcError::PermissionDenied(text))
+            } else if lower.contains("connection invalid")
+                || lower.contains("connection interrupted")
+            {
+                Err(IpcError::HelperUnavailable(
+                    "helper service is not installed or not running".to_string(),
+                ))
+            } else {
+                Err(IpcError::HelperUnavailable(text))
+            }
+        }
+        Err(IpcError::Remote { code, message })
+            if matches!(
+                code,
+                ErrorCode::Unauthorized
+                    | ErrorCode::Denied
+                    | ErrorCode::NotEntitled
+                    | ErrorCode::NotRoot
+            ) =>
+        {
+            Err(IpcError::PermissionDenied(message))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod default_client_tests {
+    use super::*;
+
+    #[test]
+    fn capability_payload_round_trips() {
+        let capabilities = HelperCapabilities::unavailable("helper not installed");
+        let bytes = postcard::to_allocvec(&capabilities).unwrap();
+        let decoded: HelperCapabilities = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.protocol, PROTOCOL_VERSION);
+        assert_eq!(decoded.notes, capabilities.notes);
+        assert_eq!(decoded.state(PrivilegedOp::SmcRead), capabilities.state(PrivilegedOp::SmcRead));
+    }
+
+    #[test]
+    #[ignore = "requires the installed helper state to be inspected on this host"]
+    fn live_connect_default_reports_capabilities_or_typed_error() {
+        match connect_default_with_capabilities() {
+            Ok((_client, capabilities)) => {
+                println!(
+                    "capabilities protocol={} helper={} root={} ops={}",
+                    capabilities.protocol,
+                    capabilities.helper_version,
+                    capabilities.root,
+                    capabilities.ops.len()
+                );
+            }
+            Err(error) => println!("typed connect error: {error}"),
+        }
+    }
+
+    #[test]
+    fn missing_helper_maps_to_typed_error() {
+        match connect_default() {
+            Ok(_) => {}
+            Err(IpcError::HelperUnavailable(_))
+            | Err(IpcError::HelperNotApproved(_))
+            | Err(IpcError::PermissionDenied(_))
+            | Err(IpcError::Timeout { .. }) => {}
+            Err(other) => panic!("unexpected typed error: {other}"),
+        }
     }
 }

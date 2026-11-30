@@ -7414,8 +7414,11 @@ name = "uninformer-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "libc",
  "uninformer-helper",
+ "uninformer-ipc",
+ "uninformer-model",
  "uninformer-platform",
  "uninformer-platform-linux",
  "uninformer-platform-macos",
@@ -7444,6 +7447,8 @@ dependencies = [
 name = "uninformer-ipc"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
+ "libc",
  "postcard",
  "serde",
 ]

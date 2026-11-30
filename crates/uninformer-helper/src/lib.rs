@@ -55,3 +55,75 @@ pub fn uninstall_helper() -> Result<String, String> {
 pub fn status_helper() -> Result<String, String> {
     Err("SMAppService is macOS-only".to_string())
 }
+
+/// Small, UI-consumable administrative surface around the platform installers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperState {
+    Installed,
+    RequiresApproval,
+    NotInstalled,
+    Unknown(String),
+}
+
+pub struct HelperAdmin;
+
+impl HelperAdmin {
+    pub fn status() -> Result<HelperState, String> {
+        status_helper().map(|status| classify_status(&status))
+    }
+
+    pub fn install() -> Result<String, String> {
+        install_helper()
+    }
+
+    pub fn uninstall() -> Result<String, String> {
+        uninstall_helper()
+    }
+}
+
+fn classify_status(status: &str) -> HelperState {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("requiresapproval") || lower.contains("requires approval") {
+        HelperState::RequiresApproval
+    } else if lower == "enabled"
+        || lower.contains(": active/")
+        || lower.contains(": inactive/")
+        || lower.contains("installed uninformer-helper")
+    {
+        HelperState::Installed
+    } else if lower.contains("not installed")
+        || lower == "notregistered"
+        || lower == "notfound"
+    {
+        HelperState::NotInstalled
+    } else {
+        HelperState::Unknown(status.to_string())
+    }
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::{classify_status, HelperState};
+
+    #[test]
+    fn classifies_platform_status_strings() {
+        assert_eq!(classify_status("Enabled"), HelperState::Installed);
+        assert_eq!(
+            classify_status("RequiresApproval"),
+            HelperState::RequiresApproval
+        );
+        assert_eq!(classify_status("NotFound"), HelperState::NotInstalled);
+        assert_eq!(
+            classify_status("uninformer-helper.service: active/running (/x)"),
+            HelperState::Installed
+        );
+        assert_eq!(
+            classify_status("not installed (/etc/systemd/system/uninformer-helper.service)"),
+            HelperState::NotInstalled
+        );
+        assert!(matches!(
+            classify_status("something new"),
+            HelperState::Unknown(_)
+        ));
+    }
+}
