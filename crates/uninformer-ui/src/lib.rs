@@ -446,7 +446,7 @@ impl Default for UiSettings {
             statistics_rail_width: 260.0,
             one_graph_per_cpu: false,
             start_page: 0,
-            refresh_ms: 3000,
+            refresh_ms: 5000,
             history_samples: 3600,
             decimal_units: false,
             density: "normal".to_string(),
@@ -624,7 +624,7 @@ fn load_settings() -> UiSettings {
             }
             "one_graph_per_cpu" => settings.one_graph_per_cpu = value.trim() == "true",
             "start_page" => settings.start_page = value.trim().parse().unwrap_or(0).min(2),
-            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(3000).clamp(250, 60_000),
+            "refresh_ms" => settings.refresh_ms = value.trim().parse().unwrap_or(5000).clamp(1_000, 10_000).clamp(1_000, 10_000),
             "history_samples" => settings.history_samples = value.trim().parse().unwrap_or(3600).clamp(60, 86_400),
             "decimal_units" => settings.decimal_units = value.trim() == "true",
             "density" => settings.density = if value.trim() == "compact" { "compact".into() } else { "normal".into() },
@@ -1061,6 +1061,9 @@ impl Shell {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        self.stores
+            .platform
+            .set_signature_checks(self.process_columns.visible.contains("signature"));
         let mut dirty = false;
         let process_table = self.stores.processes.load_full();
         if process_table.generation != self.last_process_generation {
@@ -2192,7 +2195,7 @@ const PROCESS_COLUMN_CATALOG: &[ColumnDef] = &[
     ColumnDef { id: "systemd", label: "systemd unit", group: "Process", width: 190.0, right: false, default_visible: false },
     ColumnDef { id: "arch", label: "Architecture", group: "Process", width: 82.0, right: false, default_visible: false },
     ColumnDef { id: "translated", label: "Translated", group: "Process", width: 78.0, right: false, default_visible: false },
-    ColumnDef { id: "signature", label: "Signature", group: "Security", width: 118.0, right: false, default_visible: true },
+    ColumnDef { id: "signature", label: "Signature", group: "Security", width: 118.0, right: false, default_visible: false },
     ColumnDef { id: "team", label: "Team ID", group: "Security", width: 104.0, right: false, default_visible: false },
     ColumnDef { id: "cdhash", label: "CDHash", group: "Security", width: 130.0, right: false, default_visible: false },
     ColumnDef { id: "priority", label: "Priority", group: "Scheduling", width: 64.0, right: true, default_visible: false },

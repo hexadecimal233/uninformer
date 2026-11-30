@@ -51,6 +51,8 @@ const PROC_PIDFDVNODEPATHINFO: i32 = 2;
 const PROC_PIDFDSOCKETINFO: i32 = 3;
 const PROC_PIDFDPIPEINFO: i32 = 6;
 const RUSAGE_INFO_V6: i32 = 6;
+static SIGNATURE_CHECKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 const KERN_PROCARGS2: i32 = 49;
 const MAXPATHLEN: usize = 1024;
 const PROC_FDTYPE_VNODE: u32 = 1;
@@ -743,6 +745,10 @@ impl Platform for MacPlatform {
         process_details_impl(key)
     }
 
+    fn set_signature_checks(&self, enabled: bool) {
+        SIGNATURE_CHECKS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn process_action(&self, key: ProcessKey, action: ProcessAction) -> Result<(), String> {
         process_action_impl(key, action)
     }
@@ -862,11 +868,16 @@ impl MacProcessSource {
         if let Some(cached) = self.signature_cache.lock().unwrap().get(path) {
             return cached.clone();
         }
+        if !SIGNATURE_CHECKS.load(std::sync::atomic::Ordering::Relaxed) {
+            return FieldState::Unavailable(
+                "Signature checks are disabled while the Signature column is hidden".into(),
+            );
+        }
         let completed = self
             .signature_completed
             .load(std::sync::atomic::Ordering::Relaxed);
         let outstanding = self.signature_pending.len().saturating_sub(completed);
-        if outstanding < 16 && self.signature_pending.insert(path.to_string()) {
+        if outstanding < 4 && self.signature_pending.insert(path.to_string()) {
             let _ = self.signature_tx.send(path.to_string());
         }
         FieldState::Unavailable("Signature check in progress".to_string())
@@ -915,7 +926,7 @@ impl Default for MacProcessSource {
 
 impl ProcessSource for MacProcessSource {
     fn sample(&mut self, now: Instant) -> Vec<ProcessRecord> {
-        if now.duration_since(self.launchd_refresh) >= std::time::Duration::from_secs(10) {
+        if now.duration_since(self.launchd_refresh) >= std::time::Duration::from_secs(30) {
             self.launchd_refresh = now;
             if let Ok(labels) = launchd_pid_labels() {
                 self.launchd_labels = labels;
@@ -1136,7 +1147,7 @@ impl ProcessSource for MacProcessSource {
             let cached_fds = self
                 .fd_cache
                 .get(&key)
-                .filter(|(at, _, _)| now.duration_since(*at) < std::time::Duration::from_secs(5))
+                .filter(|(at, _, _)| now.duration_since(*at) < std::time::Duration::from_secs(30))
                 .map(|(_, handles, ports)| (*handles, *ports));
             let (handles, ports) = match cached_fds {
                 Some((handles, ports)) => (

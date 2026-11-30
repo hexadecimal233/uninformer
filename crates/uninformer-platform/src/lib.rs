@@ -59,6 +59,10 @@ pub trait Platform: Send + Sync + 'static {
 
     /// Native action with PID-reuse validation. Platforms that cannot perform
     /// an action return an exact reason rather than pretending success.
+    /// Enable/disable expensive code-signature scans. Hidden signature
+    /// columns must not trigger executable scans.
+    fn set_signature_checks(&self, _enabled: bool) {}
+
     fn process_action(
         &self,
         _key: uninformer_model::ProcessKey,
