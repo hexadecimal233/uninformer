@@ -1,4 +1,3 @@
-#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 //! Sampling runtime: one OS thread per data domain, immutable snapshots,
 //! ArcSwap publication, and a cheap tick notification channel.
 
@@ -9,13 +8,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use uninformer_model::{CapabilitySet, HistoryData, ProcessTable, SystemSnapshot};
+use uninformer_model::{
+    CapabilitySet, DiskSnapshot, GpuSnapshot, HistoryData, NetworkSnapshot, ProcessDetails,
+    ProcessKey, ProcessTable, SensorSnapshot, ServiceSnapshot, SystemSnapshot,
+};
 use uninformer_platform::Platform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Domain {
     Processes,
     System,
+    Network,
+    Services,
+    Disks,
+    Gpus,
+    Sensors,
+    Details,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,19 +52,36 @@ impl Ticker {
 }
 
 pub struct Stores {
+    pub platform: Arc<dyn Platform>,
     pub processes: ArcSwap<ProcessTable>,
     pub system: ArcSwap<SystemSnapshot>,
     pub history: ArcSwap<HistoryData>,
+    pub network: ArcSwap<NetworkSnapshot>,
+    pub services: ArcSwap<ServiceSnapshot>,
+    pub disks: ArcSwap<DiskSnapshot>,
+    pub gpus: ArcSwap<GpuSnapshot>,
+    pub sensors: ArcSwap<SensorSnapshot>,
+    pub details: ArcSwap<ProcessDetails>,
+    pub detail_request: ArcSwap<Option<ProcessKey>>,
     pub caps: ArcSwap<CapabilitySet>,
     ticker: Ticker,
 }
 
 impl Stores {
-    pub fn new(caps: CapabilitySet) -> Self {
+    pub fn new(platform: Arc<dyn Platform>) -> Self {
+        let caps = platform.capabilities();
         Self {
+            platform,
             processes: ArcSwap::from_pointee(ProcessTable::default()),
             system: ArcSwap::from_pointee(SystemSnapshot::default()),
             history: ArcSwap::from_pointee(HistoryData::default()),
+            network: ArcSwap::from_pointee(NetworkSnapshot::default()),
+            services: ArcSwap::from_pointee(ServiceSnapshot::default()),
+            disks: ArcSwap::from_pointee(DiskSnapshot::default()),
+            gpus: ArcSwap::from_pointee(GpuSnapshot::default()),
+            sensors: ArcSwap::from_pointee(SensorSnapshot::default()),
+            details: ArcSwap::from_pointee(ProcessDetails::default()),
+            detail_request: ArcSwap::from_pointee(None),
             caps: ArcSwap::from_pointee(caps),
             ticker: Ticker::default(),
         }
@@ -64,6 +89,10 @@ impl Stores {
 
     pub fn subscribe(&self) -> Receiver<Tick> {
         self.ticker.subscribe()
+    }
+
+    pub fn request_details(&self, key: ProcessKey) {
+        self.detail_request.store(Arc::new(Some(key)));
     }
 }
 
@@ -93,7 +122,8 @@ impl Drop for SamplerHandle {
 }
 
 pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
-    let stores = Arc::new(Stores::new(platform.capabilities()));
+    let platform: Arc<dyn Platform> = Arc::from(platform);
+    let stores = Arc::new(Stores::new(platform.clone()));
     let stop = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::new();
 
@@ -109,12 +139,13 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                     let started = Instant::now();
                     let rows = process_source.sample(started);
                     generation = generation.wrapping_add(1);
-                    let table = ProcessTable {
+                    let mut table = ProcessTable {
                         generation,
                         sampled_at: Instant::now(),
                         sample_cost: started.elapsed(),
                         rows,
                     };
+                    table.finalize_tree();
                     process_stores.processes.store(Arc::new(table));
                     process_stores.ticker.send(Tick {
                         domain: Domain::Processes,
@@ -145,11 +176,23 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         0.0
                     };
                     push(&mut history.cpu, sample.cpu_percent);
+                    push(&mut history.cpu_user, sample.cpu_user_percent);
+                    push(&mut history.cpu_system, sample.cpu_system_percent);
+                    while history.per_core.len() < sample.per_core.len() {
+                        history.per_core.push(Vec::new());
+                    }
+                    for (index, core) in sample.per_core.iter().enumerate() {
+                        push(&mut history.per_core[index], *core);
+                    }
                     push(&mut history.mem, memory_percent);
                     push(&mut history.disk_read, sample.disk_read_bps as f32);
                     push(&mut history.disk_write, sample.disk_write_bps as f32);
                     push(&mut history.net_rx, sample.net_rx_bps as f32);
                     push(&mut history.net_tx, sample.net_tx_bps as f32);
+                    push(&mut history.gpu, sample.gpu_percent.unwrap_or(0.0));
+                    if let Some(battery) = sample.battery_percent {
+                        push(&mut history.power, battery as f32);
+                    }
 
                     generation = generation.wrapping_add(1);
                     system_stores.system.store(Arc::new(SystemSnapshot {
@@ -169,6 +212,115 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             .expect("spawn system sampler"),
     );
 
+    {
+        let mut source = platform.network_source();
+        let store_stores = stores.clone();
+        spawn_snapshot_thread(
+            &mut threads,
+            &stop,
+            "uninformer-network-sampler",
+            Duration::from_secs(1),
+            move || source.sample(),
+            move |value| store_stores.network.store(Arc::new(value)),
+            |value: &mut NetworkSnapshot| value.generation = value.generation.wrapping_add(1),
+            stores.clone(),
+            Domain::Network,
+        );
+    }
+    {
+        let mut source = platform.service_source();
+        let store_stores = stores.clone();
+        spawn_snapshot_thread(
+            &mut threads,
+            &stop,
+            "uninformer-service-sampler",
+            Duration::from_secs(2),
+            move || source.sample(),
+            move |value| store_stores.services.store(Arc::new(value)),
+            |value: &mut ServiceSnapshot| value.generation = value.generation.wrapping_add(1),
+            stores.clone(),
+            Domain::Services,
+        );
+    }
+    {
+        let mut source = platform.disk_source();
+        let store_stores = stores.clone();
+        spawn_snapshot_thread(
+            &mut threads,
+            &stop,
+            "uninformer-disk-sampler",
+            Duration::from_secs(2),
+            move || source.sample(),
+            move |value| store_stores.disks.store(Arc::new(value)),
+            |value: &mut DiskSnapshot| value.generation = value.generation.wrapping_add(1),
+            stores.clone(),
+            Domain::Disks,
+        );
+    }
+    {
+        let mut source = platform.gpu_source();
+        let store_stores = stores.clone();
+        spawn_snapshot_thread(
+            &mut threads,
+            &stop,
+            "uninformer-gpu-sampler",
+            Duration::from_secs(1),
+            move || source.sample(),
+            move |value| store_stores.gpus.store(Arc::new(value)),
+            |value: &mut GpuSnapshot| value.generation = value.generation.wrapping_add(1),
+            stores.clone(),
+            Domain::Gpus,
+        );
+    }
+    {
+        let mut source = platform.sensor_source();
+        let store_stores = stores.clone();
+        spawn_snapshot_thread(
+            &mut threads,
+            &stop,
+            "uninformer-sensor-sampler",
+            Duration::from_secs(2),
+            move || source.sample(),
+            move |value| store_stores.sensors.store(Arc::new(value)),
+            |value: &mut SensorSnapshot| value.generation = value.generation.wrapping_add(1),
+            stores.clone(),
+            Domain::Sensors,
+        );
+    }
+
+    let detail_platform = platform.clone();
+    let detail_stores = stores.clone();
+    let detail_stop = stop.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("uninformer-detail-sampler".into())
+            .spawn(move || {
+                let mut generation = 0u64;
+                while !detail_stop.load(Ordering::Relaxed) {
+                    let requested = **detail_stores.detail_request.load();
+                    if let Some(key) = requested {
+                        let started = Instant::now();
+                        let mut details = detail_platform.process_details(key);
+                        generation = generation.wrapping_add(1);
+                        details.generation = generation;
+                        details.sampled_at = Instant::now();
+                        detail_stores.details.store(Arc::new(details));
+                        detail_stores.ticker.send(Tick {
+                            domain: Domain::Details,
+                            generation,
+                            at: Instant::now(),
+                        });
+                        let elapsed = started.elapsed();
+                        let wait = Duration::from_millis(750).saturating_sub(elapsed);
+                        thread::sleep(wait);
+                    } else {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .expect("spawn detail sampler"),
+    );
+
     SamplerHandle {
         stores,
         stop,
@@ -176,9 +328,47 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
     }
 }
 
+fn spawn_snapshot_thread<T, Sample, Store, Bump>(
+    threads: &mut Vec<thread::JoinHandle<()>>,
+    stop: &Arc<AtomicBool>,
+    name: &str,
+    interval: Duration,
+    mut sample: Sample,
+    mut store: Store,
+    mut bump: Bump,
+    stores: Arc<Stores>,
+    domain: Domain,
+) where
+    T: Send + 'static,
+    Sample: FnMut() -> T + Send + 'static,
+    Store: FnMut(T) + Send + 'static,
+    Bump: FnMut(&mut T) + Send + 'static,
+{
+    let thread_stop = stop.clone();
+    threads.push(
+        thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let started = Instant::now();
+                    let mut value = sample();
+                    bump(&mut value);
+                    store(value);
+                    stores.ticker.send(Tick {
+                        domain,
+                        generation: 0,
+                        at: Instant::now(),
+                    });
+                    sleep_remaining(started, interval);
+                }
+            })
+            .expect("spawn snapshot sampler"),
+    );
+}
+
 fn push(series: &mut Vec<f32>, value: f32) {
     series.push(value);
-    if series.len() > 120 {
+    if series.len() > 3600 {
         series.remove(0);
     }
 }

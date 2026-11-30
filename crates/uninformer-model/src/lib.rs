@@ -39,6 +39,10 @@ impl<T> FieldState<T> {
             Self::Unavailable(reason) => FieldState::Unavailable(reason),
         }
     }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::Unavailable(reason.into())
+    }
 }
 
 impl<T> From<Option<T>> for FieldState<T> {
@@ -52,11 +56,8 @@ impl<T> From<Option<T>> for FieldState<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchInfo {
-    /// `arm64`, `x86_64`, `i386`, `arm`, ...
     pub label: String,
-    /// True when the process is running under a translation layer.
     pub translated: bool,
-    /// Optional interpreter / note, e.g. `Rosetta`, `qemu-x86_64`.
     pub detail: Option<String>,
 }
 
@@ -94,19 +95,33 @@ impl ProcessState {
 pub struct ProcessRecord {
     pub key: ProcessKey,
     pub ppid: u32,
+    /// True when the parent PID resolved to a live row in the same sample.
+    pub ppid_valid: bool,
     pub name: String,
     pub exe: FieldState<String>,
+    pub cmdline: FieldState<Vec<String>>,
+    pub cwd: FieldState<String>,
+    pub bundle_id: FieldState<String>,
+    pub launchd_label: FieldState<String>,
+    pub systemd_unit: FieldState<String>,
     pub user: String,
     pub uid: u32,
     pub state: ProcessState,
     /// Percent of one CPU; may exceed 100 for multithreaded processes.
     pub cpu_percent: f32,
-    /// Total CPU time in nanoseconds.
     pub cpu_time_ns: u64,
     pub memory_bytes: u64,
     pub threads: u32,
     pub disk_read_bps: f32,
     pub disk_write_bps: f32,
+    pub io_read_bytes: u64,
+    pub io_write_bytes: u64,
+    pub net_rx_bps: FieldState<f32>,
+    pub net_tx_bps: FieldState<f32>,
+    pub handles: FieldState<u32>,
+    pub ports: FieldState<u32>,
+    pub energy_nj: FieldState<u64>,
+    pub gpu_percent: FieldState<f32>,
     pub signature: FieldState<SignatureInfo>,
     pub arch: FieldState<ArchInfo>,
     pub start_time_secs: u64,
@@ -115,9 +130,20 @@ pub struct ProcessRecord {
 impl ProcessRecord {
     pub fn cpu_label(&self) -> String {
         if self.cpu_percent < 0.05 && self.cpu_time_ns == 0 {
-            "—".to_string()
+            "0.0%".to_string()
         } else {
             format!("{:.1}%", self.cpu_percent)
+        }
+    }
+
+    pub fn command_line(&self) -> String {
+        match &self.cmdline {
+            FieldState::Value(args) => args.join(" "),
+            FieldState::Unavailable(_) => self
+                .exe
+                .value()
+                .cloned()
+                .unwrap_or_else(|| self.name.clone()),
         }
     }
 }
@@ -153,11 +179,27 @@ impl ProcessTable {
     pub fn thread_count(&self) -> u64 {
         self.rows.iter().map(|row| row.threads as u64).sum()
     }
+
+    /// Recompute parent-link integrity after a sample. Rows whose parent PID is
+    /// present are marked valid; PID reuse is detected by comparing start time
+    /// only where the platform supplies it.
+    pub fn finalize_tree(&mut self) {
+        let pids: std::collections::HashMap<u32, u64> = self
+            .rows
+            .iter()
+            .map(|row| (row.key.pid, row.key.start))
+            .collect();
+        for row in &mut self.rows {
+            row.ppid_valid = row.ppid == 0 || pids.contains_key(&row.ppid);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SystemSample {
     pub cpu_percent: f32,
+    pub cpu_user_percent: f32,
+    pub cpu_system_percent: f32,
     pub per_core: Vec<f32>,
     pub cpu_brand: String,
     pub mem_total: u64,
@@ -200,11 +242,227 @@ impl Default for SystemSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct HistoryData {
     pub cpu: Vec<f32>,
+    pub cpu_user: Vec<f32>,
+    pub cpu_system: Vec<f32>,
+    pub per_core: Vec<Vec<f32>>,
     pub mem: Vec<f32>,
     pub disk_read: Vec<f32>,
     pub disk_write: Vec<f32>,
     pub net_rx: Vec<f32>,
     pub net_tx: Vec<f32>,
+    pub gpu: Vec<f32>,
+    pub power: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThreadRecord {
+    pub id: u64,
+    pub name: FieldState<String>,
+    pub state: ProcessState,
+    pub user_time_ns: u64,
+    pub system_time_ns: u64,
+    pub cpu_percent: f32,
+    pub priority: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModuleRecord {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+    pub arch: FieldState<ArchInfo>,
+    pub signature: FieldState<SignatureInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HandleRecord {
+    pub fd: i32,
+    pub kind: String,
+    pub path: FieldState<String>,
+    pub detail: FieldState<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryRegion {
+    pub start: u64,
+    pub end: u64,
+    pub protection: String,
+    pub path: FieldState<String>,
+    pub resident_pages: u64,
+    pub dirty_pages: u64,
+    pub shared_pages: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnvVar {
+    pub key: String,
+    pub value: FieldState<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkFlow {
+    pub pid: u32,
+    pub process: FieldState<String>,
+    pub proto: String,
+    pub family: String,
+    pub local: String,
+    pub remote: String,
+    pub state: String,
+    pub fd: Option<i32>,
+    pub rx_bytes: FieldState<u64>,
+    pub tx_bytes: FieldState<u64>,
+    pub rx_bps: FieldState<f32>,
+    pub tx_bps: FieldState<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkInterface {
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub up: bool,
+    pub loopback: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessDetails {
+    pub key: ProcessKey,
+    pub generation: u64,
+    pub sampled_at: Instant,
+    pub threads: FieldState<Vec<ThreadRecord>>,
+    pub modules: FieldState<Vec<ModuleRecord>>,
+    pub handles: FieldState<Vec<HandleRecord>>,
+    pub memory: FieldState<Vec<MemoryRegion>>,
+    pub environment: FieldState<Vec<EnvVar>>,
+    pub network: FieldState<Vec<NetworkFlow>>,
+    pub security: FieldState<SignatureInfo>,
+    pub cmdline: FieldState<Vec<String>>,
+    pub cwd: FieldState<String>,
+    pub bundle_id: FieldState<String>,
+    pub launchd_label: FieldState<String>,
+}
+
+pub type ProcessDetail = ProcessDetails;
+
+impl Default for ProcessDetails {
+    fn default() -> Self {
+        Self {
+            key: ProcessKey { pid: 0, start: 0 },
+            generation: 0,
+            sampled_at: Instant::now(),
+            threads: FieldState::unavailable("No process selected"),
+            modules: FieldState::unavailable("No process selected"),
+            handles: FieldState::unavailable("No process selected"),
+            memory: FieldState::unavailable("No process selected"),
+            environment: FieldState::unavailable("No process selected"),
+            network: FieldState::unavailable("No process selected"),
+            security: FieldState::unavailable("No process selected"),
+            cmdline: FieldState::unavailable("No process selected"),
+            cwd: FieldState::unavailable("No process selected"),
+            bundle_id: FieldState::unavailable("No process selected"),
+            launchd_label: FieldState::unavailable("No process selected"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NetworkSnapshot {
+    pub generation: u64,
+    pub sampled_at: Option<Instant>,
+    pub flows: Vec<NetworkFlow>,
+    pub interfaces: Vec<NetworkInterface>,
+    pub sources: Vec<SourceStatus>,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceRecord {
+    pub label: String,
+    pub pid: Option<u32>,
+    pub state: String,
+    pub domain: String,
+    pub service_type: String,
+    pub path: FieldState<String>,
+    pub description: FieldState<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ServiceSnapshot {
+    pub generation: u64,
+    pub sampled_at: Option<Instant>,
+    pub services: Vec<ServiceRecord>,
+    pub sources: Vec<SourceStatus>,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiskRecord {
+    pub device: String,
+    pub mount: FieldState<String>,
+    pub filesystem: FieldState<String>,
+    pub total_bytes: FieldState<u64>,
+    pub used_bytes: FieldState<u64>,
+    pub free_bytes: FieldState<u64>,
+    pub read_bps: FieldState<f64>,
+    pub write_bps: FieldState<f64>,
+    pub model: FieldState<String>,
+    pub smart: FieldState<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiskSnapshot {
+    pub generation: u64,
+    pub sampled_at: Option<Instant>,
+    pub disks: Vec<DiskRecord>,
+    pub sources: Vec<SourceStatus>,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuRecord {
+    pub name: String,
+    pub adapter: String,
+    pub utilization_percent: FieldState<f32>,
+    pub memory_used: FieldState<u64>,
+    pub memory_total: FieldState<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GpuSnapshot {
+    pub generation: u64,
+    pub sampled_at: Option<Instant>,
+    pub adapters: Vec<GpuRecord>,
+    pub sources: Vec<SourceStatus>,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SensorRecord {
+    pub name: String,
+    pub value: FieldState<f64>,
+    pub unit: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HardwareNode {
+    pub name: String,
+    pub detail: FieldState<String>,
+    pub children: Vec<HardwareNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SensorSnapshot {
+    pub generation: u64,
+    pub sampled_at: Option<Instant>,
+    pub sensors: Vec<SensorRecord>,
+    pub hardware: Vec<HardwareNode>,
+    pub sources: Vec<SourceStatus>,
+    pub raw: Vec<SourceKeyValue>,
+    pub unavailable: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +472,7 @@ pub struct CapabilitySet {
     pub gpu: bool,
     pub battery: bool,
     pub translation_detection: bool,
+    pub smart: bool,
     pub notes: Vec<String>,
 }
 
@@ -225,6 +484,7 @@ impl Default for CapabilitySet {
             gpu: false,
             battery: false,
             translation_detection: true,
+            smart: false,
             notes: Vec::new(),
         }
     }
@@ -236,6 +496,104 @@ impl CapabilitySet {
             "helper active"
         } else {
             "limited mode"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceState {
+    Available,
+    Denied,
+    Unsupported,
+    Error,
+}
+
+impl SourceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Denied => "denied",
+            Self::Unsupported => "unsupported",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceStatus {
+    pub id: String,
+    pub label: String,
+    pub state: SourceState,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceKeyValue {
+    pub source: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessAction {
+    pub id: String,
+    pub value: Option<String>,
+}
+
+impl ProcessAction {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            value: None,
+        }
+    }
+
+    pub fn with_value(id: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            value: Some(value.into()),
+        }
+    }
+}
+
+pub const ACTION_KILL: &str = "kill";
+pub const ACTION_SUSPEND: &str = "suspend";
+pub const ACTION_RESUME: &str = "resume";
+pub const ACTION_PRIORITY: &str = "priority";
+pub const ACTION_QOS: &str = "qos";
+pub const ACTION_OPEN_EXE: &str = "open-executable";
+pub const ACTION_REVEAL_EXE: &str = "reveal-executable";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QosClass {
+    Background,
+    Utility,
+    Default,
+    UserInitiated,
+    UserInteractive,
+}
+
+impl QosClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Background => "Background",
+            Self::Utility => "Utility",
+            Self::Default => "Default",
+            Self::UserInitiated => "User initiated",
+            Self::UserInteractive => "User interactive",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "Background" => Some(Self::Background),
+            "Utility" => Some(Self::Utility),
+            "Default" => Some(Self::Default),
+            "User initiated" => Some(Self::UserInitiated),
+            "User interactive" => Some(Self::UserInteractive),
+            _ => None,
         }
     }
 }
@@ -281,10 +639,8 @@ pub fn format_uptime(seconds: u64) -> String {
 }
 
 pub fn format_time_secs(secs: u64) -> String {
-    // Deliberately simple and locale-independent; the UI only needs a stable
-    // compact timestamp for process start times.
     if secs == 0 {
-        return "—".to_string();
+        return "Unknown".to_string();
     }
     let secs = secs % 86_400;
     format!(

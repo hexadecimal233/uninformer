@@ -12,3 +12,4 @@ gpui-kit.workspace = true
 async-channel.workspace = true
 anyhow.workspace = true
 
+libc.workspace = true

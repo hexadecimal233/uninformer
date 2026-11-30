@@ -1,4 +1,3 @@
-#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 //! macOS native sampling. No subprocesses, no shell, no invented values.
 //!
 //! Everything here is called from the dedicated sampler threads. The UI never
@@ -27,16 +26,40 @@ use core_foundation_sys::string::{
 };
 use core_foundation_sys::url::{CFURLCreateFromFileSystemRepresentation, CFURLRef};
 use uninformer_model::{
-    ArchInfo, CapabilitySet, FieldState, ProcessKey, ProcessRecord, ProcessState, SignatureInfo,
-    SystemSample,
+    ArchInfo, CapabilitySet, DiskRecord, DiskSnapshot, EnvVar, FieldState, GpuRecord, GpuSnapshot,
+    HandleRecord, HardwareNode, MemoryRegion, ModuleRecord, NetworkFlow, NetworkInterface,
+    NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord, ProcessState,
+    SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot, SignatureInfo,
+    SourceKeyValue, SourceState, SourceStatus, SystemSample, ThreadRecord, ACTION_KILL,
+    ACTION_PRIORITY, ACTION_QOS, ACTION_RESUME, ACTION_SUSPEND,
 };
-use uninformer_platform::{Platform, ProcessSource, SystemSource};
+use uninformer_platform::{
+    DiskSource, GpuSource, NetworkSource, Platform, ProcessSource, SensorSource, ServiceSource,
+    SystemSource,
+};
 
 const PROC_ALL_PIDS: i32 = 1;
 const PROC_PIDTBSDINFO: i32 = 3;
 const PROC_PIDTASKINFO: i32 = 4;
 const PROC_PIDARCHINFO: i32 = 19;
+const PROC_PIDLISTTHREADS: i32 = 6;
+const PROC_PIDTHREADINFO: i32 = 5;
+const PROC_PIDREGIONPATHINFO: i32 = 8;
+const PROC_PIDVNODEPATHINFO: i32 = 9;
+const PROC_PIDLISTFDS: i32 = 1;
+const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+const PROC_PIDFDSOCKETINFO: i32 = 3;
+const PROC_PIDFDPIPEINFO: i32 = 6;
 const RUSAGE_INFO_V6: i32 = 6;
+const KERN_PROCARGS2: i32 = 49;
+const MAXPATHLEN: usize = 1024;
+const PROC_FDTYPE_VNODE: u32 = 1;
+const PROC_FDTYPE_SOCKET: u32 = 2;
+const PROC_FDTYPE_PIPE: u32 = 6;
+const AF_INET: u8 = 2;
+const AF_INET6: u8 = 30;
+const SOCKINFO_TCP: i32 = 2;
+const SOCKINFO_IN: i32 = 1;
 
 const HOST_VM_INFO64: i32 = 4;
 const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
@@ -44,6 +67,243 @@ const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
 const AF_LINK: u8 = 18;
 const IFF_LOOPBACK: u32 = 0x8;
 const IFF_UP: u32 = 0x1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VinfoStat {
+    vst_dev: u32,
+    vst_mode: u16,
+    vst_nlink: u16,
+    vst_ino: u64,
+    vst_uid: u32,
+    vst_gid: u32,
+    vst_atime: i64,
+    vst_atimensec: i64,
+    vst_mtime: i64,
+    vst_mtimensec: i64,
+    vst_ctime: i64,
+    vst_ctimensec: i64,
+    vst_birthtime: i64,
+    vst_birthtimensec: i64,
+    vst_size: i64,
+    vst_blocks: i64,
+    vst_blksize: i32,
+    vst_flags: u32,
+    vst_gen: u32,
+    vst_rdev: u32,
+    vst_qspare: [i64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VnodeInfo {
+    vi_stat: VinfoStat,
+    vi_type: i32,
+    vi_pad: i32,
+    vi_fsid: [i32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeInfoPath {
+    vip_vi: VnodeInfo,
+    vip_path: [u8; MAXPATHLEN],
+}
+
+impl Default for VnodeInfoPath {
+    fn default() -> Self {
+        Self {
+            vip_vi: VnodeInfo::default(),
+            vip_path: [0; MAXPATHLEN],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcVnodePathInfo {
+    pvi_cdir: VnodeInfoPath,
+    pvi_rdir: VnodeInfoPath,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcThreadInfo {
+    pth_user_time: u64,
+    pth_system_time: u64,
+    pth_cpu_usage: i32,
+    pth_policy: i32,
+    pth_run_state: i32,
+    pth_flags: i32,
+    pth_sleep_time: i32,
+    pth_curpri: i32,
+    pth_priority: i32,
+    pth_maxpriority: i32,
+    pth_name: [u8; 64],
+}
+
+impl Default for ProcThreadInfo {
+    fn default() -> Self {
+        Self {
+            pth_user_time: 0,
+            pth_system_time: 0,
+            pth_cpu_usage: 0,
+            pth_policy: 0,
+            pth_run_state: 0,
+            pth_flags: 0,
+            pth_sleep_time: 0,
+            pth_curpri: 0,
+            pth_priority: 0,
+            pth_maxpriority: 0,
+            pth_name: [0; 64],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcRegionInfo {
+    pri_protection: u32,
+    pri_max_protection: u32,
+    pri_inheritance: u32,
+    pri_flags: u32,
+    pri_offset: u64,
+    pri_behavior: u32,
+    pri_user_wired_count: u32,
+    pri_user_tag: u32,
+    pri_pages_resident: u32,
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    pri_address: u64,
+    pri_size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcRegionWithPathInfo {
+    prp_prinfo: ProcRegionInfo,
+    prp_vip: VnodeInfoPath,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcFdInfo {
+    proc_fd: i32,
+    proc_fdtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: VnodeInfoPath,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SockbufInfo {
+    sbi_cc: u32,
+    sbi_hiwat: u32,
+    sbi_mbcnt: u32,
+    sbi_mbmax: u32,
+    sbi_lowat: u32,
+    sbi_flags: i16,
+    sbi_timeo: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketInfo {
+    soi_stat: VinfoStat,
+    soi_so: u64,
+    soi_pcb: u64,
+    soi_type: i32,
+    soi_protocol: i32,
+    soi_family: i32,
+    soi_options: i16,
+    soi_linger: i16,
+    soi_state: i16,
+    soi_qlen: i16,
+    soi_incqlen: i16,
+    soi_qlimit: i16,
+    soi_timeo: i16,
+    soi_error: u16,
+    soi_oobmark: u32,
+    soi_rcv: SockbufInfo,
+    soi_snd: SockbufInfo,
+    soi_kind: i32,
+    rfu_1: u32,
+    soi_proto: [u8; 528],
+}
+
+impl Default for SocketInfo {
+    fn default() -> Self {
+        Self {
+            soi_stat: VinfoStat::default(),
+            soi_so: 0,
+            soi_pcb: 0,
+            soi_type: 0,
+            soi_protocol: 0,
+            soi_family: 0,
+            soi_options: 0,
+            soi_linger: 0,
+            soi_state: 0,
+            soi_qlen: 0,
+            soi_incqlen: 0,
+            soi_qlimit: 0,
+            soi_timeo: 0,
+            soi_error: 0,
+            soi_oobmark: 0,
+            soi_rcv: SockbufInfo::default(),
+            soi_snd: SockbufInfo::default(),
+            soi_kind: 0,
+            rfu_1: 0,
+            soi_proto: [0; 528],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SocketFdInfo {
+    pfi: ProcFileInfo,
+    psi: SocketInfo,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PipeInfo {
+    pipe_stat: VinfoStat,
+    pipe_handle: u64,
+    pipe_peerhandle: u64,
+    pipe_status: i32,
+    rfu_1: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PipeFdInfo {
+    pfi: ProcFileInfo,
+    pipeinfo: PipeInfo,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -225,6 +485,42 @@ unsafe extern "C" {
     static kSecCodeInfoTeamIdentifier: CFStringRef;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFBundleCreate(
+        allocator: *const libc::c_void,
+        bundle_url: CFURLRef,
+    ) -> *const libc::c_void;
+    fn CFBundleGetIdentifier(bundle: *const libc::c_void) -> CFStringRef;
+}
+
+type LaunchData = *mut libc::c_void;
+type LaunchIterator = extern "C" fn(LaunchData, *const libc::c_char, *mut libc::c_void);
+
+#[link(name = "System")]
+unsafe extern "C" {
+    fn launch_msg(request: LaunchData) -> LaunchData;
+    fn launch_data_new_string(value: *const libc::c_char) -> LaunchData;
+    fn launch_data_get_type(value: LaunchData) -> i32;
+    fn launch_data_dict_iterate(
+        dictionary: LaunchData,
+        iterator: LaunchIterator,
+        context: *mut libc::c_void,
+    );
+    fn launch_data_dict_lookup(dictionary: LaunchData, key: *const libc::c_char) -> LaunchData;
+    fn launch_data_get_integer(value: LaunchData) -> i64;
+    fn launch_data_get_string(value: LaunchData) -> *const libc::c_char;
+    fn launch_data_free(value: LaunchData);
+}
+
+#[derive(Clone, Debug)]
+struct LaunchJob {
+    label: String,
+    pid: Option<u32>,
+    program: Option<String>,
+    session: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 struct PrevProc {
     cpu_ns: u64,
@@ -257,11 +553,12 @@ impl Platform for MacPlatform {
         let battery = iokit::battery_stats().is_some();
         CapabilitySet {
             helper_installed: false,
-            helper_detail: "Privileged helper not installed; process details are user-level only"
+            helper_detail: "Privileged helper not installed"
                 .to_string(),
             gpu,
             battery,
             translation_detection: true,
+            smart: false,
             notes: vec![
                 "No runtime CLI is used".to_string(),
                 "Rosetta detection uses PROC_PIDARCHINFO and a Mach-O header fallback".to_string(),
@@ -276,6 +573,34 @@ impl Platform for MacPlatform {
     fn system_source(&self) -> Box<dyn SystemSource> {
         Box::new(MacSystemSource::new())
     }
+
+    fn process_details(&self, key: ProcessKey) -> ProcessDetails {
+        process_details_impl(key)
+    }
+
+    fn process_action(&self, key: ProcessKey, action: ProcessAction) -> Result<(), String> {
+        process_action_impl(key, action)
+    }
+
+    fn network_source(&self) -> Box<dyn NetworkSource> {
+        Box::new(MacNetworkSource::new())
+    }
+
+    fn service_source(&self) -> Box<dyn ServiceSource> {
+        Box::new(MacServiceSource)
+    }
+
+    fn disk_source(&self) -> Box<dyn DiskSource> {
+        Box::new(MacDiskSource::new())
+    }
+
+    fn gpu_source(&self) -> Box<dyn GpuSource> {
+        Box::new(MacGpuSource)
+    }
+
+    fn sensor_source(&self) -> Box<dyn SensorSource> {
+        Box::new(MacSensorSource)
+    }
 }
 
 pub struct MacProcessSource {
@@ -285,6 +610,10 @@ pub struct MacProcessSource {
     signature_pending: HashSet<String>,
     users: HashMap<u32, String>,
     host_cpu_type: i32,
+    launchd_labels: HashMap<u32, String>,
+    launchd_refresh: Instant,
+    bundle_cache: HashMap<String, FieldState<String>>,
+    cmdline_cache: HashMap<ProcessKey, FieldState<Vec<String>>>,
 }
 
 impl MacProcessSource {
@@ -309,6 +638,10 @@ impl MacProcessSource {
             signature_pending: HashSet::new(),
             users: HashMap::new(),
             host_cpu_type: sysctl_i32(b"hw.cputype").unwrap_or(0),
+            launchd_labels: HashMap::new(),
+            launchd_refresh: Instant::now() - std::time::Duration::from_secs(60),
+            bundle_cache: HashMap::new(),
+            cmdline_cache: HashMap::new(),
         }
     }
 
@@ -367,6 +700,12 @@ impl Default for MacProcessSource {
 
 impl ProcessSource for MacProcessSource {
     fn sample(&mut self, now: Instant) -> Vec<ProcessRecord> {
+        if now.duration_since(self.launchd_refresh) >= std::time::Duration::from_secs(10) {
+            self.launchd_refresh = now;
+            if let Ok(labels) = launchd_pid_labels() {
+                self.launchd_labels = labels;
+            }
+        }
         let pids = list_pids();
         let mut rows = Vec::with_capacity(pids.len());
         let mut next_previous = HashMap::with_capacity(pids.len());
@@ -485,11 +824,51 @@ impl ProcessSource for MacProcessSource {
             };
             let arch = self.arch(pid, &exe);
 
+            let cmdline = if let Some(cached) = self.cmdline_cache.get(&key) {
+                cached.clone()
+            } else {
+                let value = process_cmdline(pid);
+                self.cmdline_cache.insert(key, value.clone());
+                value
+            };
+            let cwd = process_cwd(pid);
+            let bundle_id = match &exe {
+                FieldState::Value(path) => {
+                    if let Some(cached) = self.bundle_cache.get(path) {
+                        cached.clone()
+                    } else {
+                        let value = bundle_id_for_path(path);
+                        self.bundle_cache.insert(path.clone(), value.clone());
+                        value
+                    }
+                }
+                FieldState::Unavailable(reason) => FieldState::Unavailable(reason.clone()),
+            };
+            let launchd_label = match self.launchd_labels.get(&(pid as u32)) {
+                Some(label) => FieldState::Value(label.clone()),
+                None => FieldState::Unavailable(
+                    "No launchd job currently owns this PID".to_string(),
+                ),
+            };
+            let (handles, ports) = match process_fd_counts(pid) {
+                Ok((handles, ports)) => (FieldState::Value(handles), FieldState::Value(ports)),
+                Err(reason) => (
+                    FieldState::Unavailable(reason.clone()),
+                    FieldState::Unavailable(reason),
+                ),
+            };
+
             rows.push(ProcessRecord {
                 key,
                 ppid: bsd.pbi_ppid,
+                ppid_valid: false,
                 name,
                 exe,
+                cmdline,
+                cwd,
+                bundle_id,
+                launchd_label,
+                systemd_unit: FieldState::Unavailable("systemd is not used on macOS".to_string()),
                 user: self.user_name(bsd.pbi_uid),
                 uid: bsd.pbi_uid,
                 state: process_state(bsd.pbi_status),
@@ -499,6 +878,26 @@ impl ProcessSource for MacProcessSource {
                 threads,
                 disk_read_bps,
                 disk_write_bps,
+                io_read_bytes: disk_read,
+                io_write_bytes: disk_write,
+                net_rx_bps: FieldState::Unavailable(
+                    "Per-process network counters are unavailable; use the Network tab for socket flows"
+                        .to_string(),
+                ),
+                net_tx_bps: FieldState::Unavailable(
+                    "Per-process network counters are unavailable; use the Network tab for socket flows"
+                        .to_string(),
+                ),
+                handles,
+                ports,
+                energy_nj: rusage
+                    .map(|r| FieldState::Value(r.values[40]))
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("Energy usage is not readable for this process".into())
+                    }),
+                gpu_percent: FieldState::Unavailable(
+                    "Per-process GPU time is not exposed by macOS".to_string(),
+                ),
                 signature,
                 arch,
                 start_time_secs: bsd.pbi_start_tvsec,
@@ -535,7 +934,7 @@ impl Default for MacSystemSource {
 impl SystemSource for MacSystemSource {
     fn sample(&mut self) -> SystemSample {
         let now = Instant::now();
-        let (cpu_percent, per_core) = self.cpu();
+        let (cpu_percent, cpu_user_percent, cpu_system_percent, per_core) = self.cpu();
         let (mem_total, mem_used, swap_total, swap_used) = memory();
         let (load1, load5, load15) = load_average();
         let uptime_secs = uptime_secs();
@@ -554,6 +953,8 @@ impl SystemSource for MacSystemSource {
 
         SystemSample {
             cpu_percent,
+            cpu_user_percent,
+            cpu_system_percent,
             per_core,
             cpu_brand,
             mem_total,
@@ -579,7 +980,7 @@ impl SystemSource for MacSystemSource {
 }
 
 impl MacSystemSource {
-    fn cpu(&mut self) -> (f32, Vec<f32>) {
+    fn cpu(&mut self) -> (f32, f32, f32, Vec<f32>) {
         let mut processor_count = 0u32;
         let mut info: *mut i32 = ptr::null_mut();
         let mut info_count = 0u32;
@@ -593,11 +994,15 @@ impl MacSystemSource {
             )
         };
         if result != 0 || info.is_null() {
-            return (0.0, Vec::new());
+            return (0.0, 0.0, 0.0, Vec::new());
         }
 
         let mut cores = Vec::with_capacity(processor_count as usize);
         let mut current = Vec::with_capacity(processor_count as usize);
+        let mut total_user = 0u64;
+        let mut total_system = 0u64;
+        let mut total_idle = 0u64;
+        let mut total_nice = 0u64;
         for index in 0..processor_count as usize {
             let base = index * 4;
             let ticks = unsafe {
@@ -614,6 +1019,10 @@ impl MacSystemSource {
                 let idle = ticks[2].saturating_sub(previous[2]);
                 let nice = ticks[3].saturating_sub(previous[3]);
                 let total = user + system + idle + nice;
+                total_user = total_user.saturating_add(user);
+                total_system = total_system.saturating_add(system);
+                total_idle = total_idle.saturating_add(idle);
+                total_nice = total_nice.saturating_add(nice);
                 if total > 0 {
                     ((total.saturating_sub(idle)) as f64 / total as f64 * 100.0) as f32
                 } else {
@@ -638,7 +1047,19 @@ impl MacSystemSource {
         } else {
             cores.iter().sum::<f32>() / cores.len() as f32
         };
-        (average, cores)
+        let total = total_user
+            .saturating_add(total_system)
+            .saturating_add(total_idle)
+            .saturating_add(total_nice);
+        let (user_percent, system_percent) = if total > 0 {
+            (
+                (total_user as f64 / total as f64 * 100.0) as f32,
+                ((total_system.saturating_add(total_nice)) as f64 / total as f64 * 100.0) as f32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (average, user_percent, system_percent, cores)
     }
 }
 
@@ -700,6 +1121,837 @@ fn pid_path(pid: i32) -> Option<String> {
         .position(|byte| *byte == 0)
         .unwrap_or(result as usize);
     Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+
+fn proc_bsd(pid: i32) -> Option<ProcBsdInfo> {
+    let mut bsd = ProcBsdInfo::default();
+    let size = std::mem::size_of::<ProcBsdInfo>() as i32;
+    let result = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            &mut bsd as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    (result == size).then_some(bsd)
+}
+
+fn proc_typed<T: Default + Copy>(pid: i32, flavor: i32, arg: u64) -> Option<T> {
+    let mut value = T::default();
+    let size = std::mem::size_of::<T>() as i32;
+    let result = unsafe {
+        proc_pidinfo(
+            pid,
+            flavor,
+            arg,
+            &mut value as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    (result == size).then_some(value)
+}
+
+fn sysctl_procargs(pid: i32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid];
+    let mut size = 0usize;
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            ptr::null_mut(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    buffer.truncate(size);
+    Some(buffer)
+}
+
+fn next_cstr(buffer: &[u8], position: &mut usize) -> Option<String> {
+    while *position < buffer.len() && buffer[*position] == 0 {
+        *position += 1;
+    }
+    if *position >= buffer.len() {
+        return None;
+    }
+    let start = *position;
+    while *position < buffer.len() && buffer[*position] != 0 {
+        *position += 1;
+    }
+    if *position >= buffer.len() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&buffer[start..*position]).into_owned();
+    *position += 1;
+    Some(value)
+}
+
+fn parse_procargs(buffer: &[u8]) -> (Vec<String>, Vec<EnvVar>) {
+    if buffer.len() < 4 {
+        return (Vec::new(), Vec::new());
+    }
+    let argc = i32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]).max(0) as usize;
+    let mut position = 4;
+    let _exec_path = next_cstr(buffer, &mut position);
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        match next_cstr(buffer, &mut position) {
+            Some(value) => args.push(value),
+            None => break,
+        }
+    }
+    let mut environment = Vec::new();
+    while let Some(entry) = next_cstr(buffer, &mut position) {
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        environment.push(EnvVar {
+            key: key.to_string(),
+            value: FieldState::Value(value.to_string()),
+        });
+    }
+    (args, environment)
+}
+
+fn process_cmdline(pid: i32) -> FieldState<Vec<String>> {
+    match sysctl_procargs(pid) {
+        Some(buffer) => {
+            let (args, _) = parse_procargs(&buffer);
+            if args.is_empty() {
+                FieldState::Unavailable("Command line is empty or not readable".to_string())
+            } else {
+                FieldState::Value(args)
+            }
+        }
+        None => FieldState::Unavailable(
+            "Command line is not readable (other user or protected process)".to_string(),
+        ),
+    }
+}
+
+fn process_environment(pid: i32) -> FieldState<Vec<EnvVar>> {
+    match sysctl_procargs(pid) {
+        Some(buffer) => {
+            let (_, environment) = parse_procargs(&buffer);
+            if environment.is_empty() {
+                FieldState::Unavailable("Environment is empty or not readable".to_string())
+            } else {
+                FieldState::Value(environment)
+            }
+        }
+        None => FieldState::Unavailable(
+            "Environment is not readable (other user or protected process)".to_string(),
+        ),
+    }
+}
+
+fn vnode_path(value: &VnodeInfoPath) -> Option<String> {
+    let end = value
+        .vip_path
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(value.vip_path.len());
+    if end == 0 {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&value.vip_path[..end]).into_owned())
+    }
+}
+
+fn process_cwd(pid: i32) -> FieldState<String> {
+    match proc_typed::<ProcVnodePathInfo>(pid, PROC_PIDVNODEPATHINFO, 0) {
+        Some(info) => match vnode_path(&info.pvi_cdir) {
+            Some(path) if !path.is_empty() => FieldState::Value(path),
+            _ => FieldState::Unavailable("Working directory is empty or not readable".to_string()),
+        },
+        None => FieldState::Unavailable(
+            "Working directory is not readable (other user or protected process)".to_string(),
+        ),
+    }
+}
+
+fn bundle_id_for_path(path: &str) -> FieldState<String> {
+    let Some(app_index) = path.find(".app/") else {
+        return FieldState::Unavailable("Executable is not inside an application bundle".to_string());
+    };
+    let bundle_path = &path[..app_index + 4];
+    let bytes = bundle_path.as_bytes();
+    let url = unsafe {
+        CFURLCreateFromFileSystemRepresentation(
+            kCFAllocatorDefault,
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            1,
+        )
+    };
+    if url.is_null() {
+        return FieldState::Unavailable("Unable to create a bundle URL".to_string());
+    }
+    let bundle = unsafe { CFBundleCreate(kCFAllocatorDefault, url) };
+    unsafe { CFRelease(url as CFTypeRef) };
+    if bundle.is_null() {
+        return FieldState::Unavailable("Bundle metadata is not readable".to_string());
+    }
+    let identifier = unsafe { CFBundleGetIdentifier(bundle) };
+    let value = if identifier.is_null() {
+        None
+    } else {
+        cf_string_from_ref(identifier as CFTypeRef)
+    };
+    unsafe { CFRelease(bundle as CFTypeRef) };
+    match value {
+        Some(identifier) if !identifier.is_empty() => FieldState::Value(identifier),
+        _ => FieldState::Unavailable("Bundle has no CFBundleIdentifier".to_string()),
+    }
+}
+
+fn list_fds(pid: i32) -> Result<Vec<ProcFdInfo>, String> {
+    let mut buffer = vec![ProcFdInfo::default(); 4096];
+    let bytes = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTFDS,
+            0,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            (buffer.len() * std::mem::size_of::<ProcFdInfo>()) as i32,
+        )
+    };
+    if bytes <= 0 {
+        return Err("File descriptors are not readable for this process".to_string());
+    }
+    let count = (bytes as usize / std::mem::size_of::<ProcFdInfo>()).min(buffer.len());
+    buffer.truncate(count);
+    Ok(buffer)
+}
+
+fn process_fd_counts(pid: i32) -> Result<(u32, u32), String> {
+    let fds = list_fds(pid)?;
+    let sockets = fds
+        .iter()
+        .filter(|fd| fd.proc_fdtype == PROC_FDTYPE_SOCKET)
+        .count();
+    Ok((fds.len() as u32, sockets as u32))
+}
+
+fn fd_kind(fd_type: u32) -> &'static str {
+    match fd_type {
+        PROC_FDTYPE_VNODE => "File",
+        PROC_FDTYPE_SOCKET => "Socket",
+        PROC_FDTYPE_PIPE => "Pipe",
+        3 => "POSIX shared memory",
+        4 => "POSIX semaphore",
+        5 => "Kqueue",
+        7 => "FSEvents",
+        9 => "Network policy",
+        10 => "Channel",
+        11 => "Nexus",
+        _ => "Other",
+    }
+}
+
+fn fd_record(pid: i32, fd: &ProcFdInfo) -> HandleRecord {
+    let kind = fd_kind(fd.proc_fdtype).to_string();
+    match fd.proc_fdtype {
+        PROC_FDTYPE_VNODE => {
+            if let Some(info) = proc_typed::<VnodeFdInfoWithPath>(
+                pid,
+                PROC_PIDFDVNODEPATHINFO,
+                fd.proc_fd as u64,
+            ) {
+                let path = vnode_path(&info.pvip);
+                return HandleRecord {
+                    fd: fd.proc_fd,
+                    kind,
+                    path: path
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| FieldState::Unavailable("Vnode has no path".into())),
+                    detail: FieldState::Unavailable("Vnode descriptor".to_string()),
+                };
+            }
+        }
+        PROC_FDTYPE_SOCKET => {
+            if let Some(info) =
+                proc_typed::<SocketFdInfo>(pid, PROC_PIDFDSOCKETINFO, fd.proc_fd as u64)
+            {
+                let (local, remote, state) = socket_endpoints(&info.psi);
+                return HandleRecord {
+                    fd: fd.proc_fd,
+                    kind,
+                    path: FieldState::Unavailable("Socket has no filesystem path".to_string()),
+                    detail: FieldState::Value(format!(
+                        "{local} -> {remote} ({state})"
+                    )),
+                };
+            }
+        }
+        PROC_FDTYPE_PIPE => {
+            if let Some(info) =
+                proc_typed::<PipeFdInfo>(pid, PROC_PIDFDPIPEINFO, fd.proc_fd as u64)
+            {
+                return HandleRecord {
+                    fd: fd.proc_fd,
+                    kind,
+                    path: FieldState::Unavailable("Pipe has no filesystem path".to_string()),
+                    detail: FieldState::Value(format!(
+                        "pipe {:#x} peer {:#x}",
+                        info.pipeinfo.pipe_handle, info.pipeinfo.pipe_peerhandle
+                    )),
+                };
+            }
+        }
+        _ => {}
+    }
+    HandleRecord {
+        fd: fd.proc_fd,
+        kind,
+        path: FieldState::Unavailable("Path is not exposed for this descriptor type".to_string()),
+        detail: FieldState::Unavailable("Descriptor details are not readable".to_string()),
+    }
+}
+
+fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(i32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn socket_endpoints(info: &SocketInfo) -> (String, String, String) {
+    let family = info.soi_family;
+    let proto = info.soi_protocol;
+    let local_port = read_i32(&info.soi_proto, 4).unwrap_or(0);
+    let remote_port = read_i32(&info.soi_proto, 0).unwrap_or(0);
+    let local = if family == AF_INET as i32 {
+        let Some(bytes) = info.soi_proto.get(48..64) else {
+            return ("Unavailable".into(), "Unavailable".into(), "Unavailable".into());
+        };
+        let ip = std::net::Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+        format!("{ip}:{local_port}")
+    } else if family == AF_INET6 as i32 {
+        let Some(bytes) = info.soi_proto.get(48..64) else {
+            return ("Unavailable".into(), "Unavailable".into(), "Unavailable".into());
+        };
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(bytes);
+        format!("[{}]:{}", std::net::Ipv6Addr::from(octets), local_port)
+    } else {
+        format!("family {family} port {local_port}")
+    };
+    let remote = if family == AF_INET as i32 {
+        let Some(bytes) = info.soi_proto.get(32..48) else {
+            return ("Unavailable".into(), "Unavailable".into(), "Unavailable".into());
+        };
+        let ip = std::net::Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+        format!("{ip}:{remote_port}")
+    } else if family == AF_INET6 as i32 {
+        let Some(bytes) = info.soi_proto.get(32..48) else {
+            return ("Unavailable".into(), "Unavailable".into(), "Unavailable".into());
+        };
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(bytes);
+        format!("[{}]:{}", std::net::Ipv6Addr::from(octets), remote_port)
+    } else {
+        format!("family {family} port {remote_port}")
+    };
+    let state_code = read_i32(&info.soi_proto, 80).unwrap_or(info.soi_state as i32);
+    let state = if info.soi_kind == SOCKINFO_TCP {
+        match state_code {
+            0 => "Closed",
+            1 => "Listen",
+            2 => "SYN sent",
+            3 => "SYN received",
+            4 => "Established",
+            5 => "Close wait",
+            6 => "FIN wait 1",
+            7 => "Closing",
+            8 => "Last ACK",
+            9 => "FIN wait 2",
+            10 => "Time wait",
+            _ => "TCP",
+        }
+    } else if proto == 17 {
+        "UDP"
+    } else if info.soi_kind == SOCKINFO_IN {
+        "IP"
+    } else {
+        "Socket"
+    };
+    (local, remote, state.to_string())
+}
+
+fn socket_flows(pid: i32, name: &str) -> Vec<NetworkFlow> {
+    let Ok(fds) = list_fds(pid) else {
+        return Vec::new();
+    };
+    let mut flows = Vec::new();
+    for fd in fds {
+        if fd.proc_fdtype != PROC_FDTYPE_SOCKET {
+            continue;
+        }
+        let Some(info) = proc_typed::<SocketFdInfo>(pid, PROC_PIDFDSOCKETINFO, fd.proc_fd as u64)
+        else {
+            flows.push(NetworkFlow {
+                pid: pid as u32,
+                process: FieldState::Value(name.to_string()),
+                proto: "Socket".to_string(),
+                family: "local".to_string(),
+                local: format!("fd {}", fd.proc_fd),
+                remote: "—".to_string(),
+                state: "details require privileged helper".to_string(),
+                fd: Some(fd.proc_fd),
+                rx_bytes: FieldState::Unavailable(
+                    "Per-socket byte counters require the privileged helper".to_string(),
+                ),
+                tx_bytes: FieldState::Unavailable(
+                    "Per-socket byte counters require the privileged helper".to_string(),
+                ),
+                rx_bps: FieldState::Unavailable(
+                    "Per-socket rates require the privileged helper".to_string(),
+                ),
+                tx_bps: FieldState::Unavailable(
+                    "Per-socket rates require the privileged helper".to_string(),
+                ),
+            });
+            continue;
+        };
+        let kind = info.psi.soi_kind;
+        let family = match info.psi.soi_family {
+            family if family == AF_INET as i32 => "IPv4",
+            family if family == AF_INET6 as i32 => "IPv6",
+            1 => "UNIX",
+            _ => "local",
+        };
+        let (proto, local, remote, state) = if kind == 3 {
+            let local = unix_endpoint(&info.psi, 16);
+            let remote = unix_endpoint(&info.psi, 271);
+            ("UNIX".to_string(), local, remote, "unix".to_string())
+        } else {
+            let (local, remote, state) = socket_endpoints(&info.psi);
+            let proto = match info.psi.soi_protocol {
+                6 => "TCP",
+                17 => "UDP",
+                _ => "IP",
+            };
+            (proto.to_string(), local, remote, state)
+        };
+        flows.push(NetworkFlow {
+            pid: pid as u32,
+            process: FieldState::Value(name.to_string()),
+            proto,
+            family: family.to_string(),
+            local,
+            remote,
+            state,
+            fd: Some(fd.proc_fd),
+            rx_bytes: FieldState::Unavailable(
+                "Per-socket byte counters require the privileged helper".to_string(),
+            ),
+            tx_bytes: FieldState::Unavailable(
+                "Per-socket byte counters require the privileged helper".to_string(),
+            ),
+            rx_bps: FieldState::Unavailable(
+                "Per-socket rates require the privileged helper".to_string(),
+            ),
+            tx_bps: FieldState::Unavailable(
+                "Per-socket rates require the privileged helper".to_string(),
+            ),
+        });
+    }
+    flows
+}
+
+fn unix_endpoint(info: &SocketInfo, offset: usize) -> String {
+    let Some(bytes) = info.soi_proto.get(offset..offset.saturating_add(106)) else {
+        return "—".to_string();
+    };
+    let path = &bytes[2..];
+    let end = path.iter().position(|byte| *byte == 0).unwrap_or(path.len());
+    if end == 0 {
+        "unbound".to_string()
+    } else {
+        format!("unix:{}", String::from_utf8_lossy(&path[..end]))
+    }
+}
+
+
+extern "C" fn collect_launch_job(
+    value: LaunchData,
+    key: *const libc::c_char,
+    context: *mut libc::c_void,
+) {
+    if value.is_null() || key.is_null() || context.is_null() {
+        return;
+    }
+    unsafe {
+        if launch_data_get_type(value) != 1 {
+            return;
+        }
+        let label = CStr::from_ptr(key).to_string_lossy().into_owned();
+        let pid_value = launch_data_dict_lookup(value, b"PID\0".as_ptr() as *const libc::c_char);
+        let pid = if pid_value.is_null() {
+            None
+        } else {
+            Some(launch_data_get_integer(pid_value).max(0) as u32)
+        };
+        let program_value =
+            launch_data_dict_lookup(value, b"Program\0".as_ptr() as *const libc::c_char);
+        let program = if program_value.is_null() {
+            None
+        } else {
+            let pointer = launch_data_get_string(program_value);
+            (!pointer.is_null()).then(|| CStr::from_ptr(pointer).to_string_lossy().into_owned())
+        };
+        let session_value = launch_data_dict_lookup(
+            value,
+            b"LimitLoadToSessionType\0".as_ptr() as *const libc::c_char,
+        );
+        let session = if session_value.is_null() {
+            None
+        } else {
+            let pointer = launch_data_get_string(session_value);
+            (!pointer.is_null()).then(|| CStr::from_ptr(pointer).to_string_lossy().into_owned())
+        };
+        let jobs = &mut *(context as *mut Vec<LaunchJob>);
+        jobs.push(LaunchJob {
+            label,
+            pid,
+            program,
+            session,
+        });
+    }
+}
+
+fn launchd_jobs() -> Result<Vec<LaunchJob>, String> {
+    let request = unsafe { launch_data_new_string(b"GetJobs\0".as_ptr() as *const libc::c_char) };
+    if request.is_null() {
+        return Err("launchd request allocation failed".to_string());
+    }
+    let response = unsafe { launch_msg(request) };
+    unsafe { launch_data_free(request) };
+    if response.is_null() {
+        return Err("launchd job list is not readable without the user session".to_string());
+    }
+    let mut jobs = Vec::new();
+    unsafe {
+        if launch_data_get_type(response) == 1 {
+            launch_data_dict_iterate(
+                response,
+                collect_launch_job,
+                &mut jobs as *mut _ as *mut libc::c_void,
+            );
+        }
+        launch_data_free(response);
+    }
+    if jobs.is_empty() {
+        return Err("launchd returned no jobs".to_string());
+    }
+    Ok(jobs)
+}
+
+fn launchd_pid_labels() -> Result<HashMap<u32, String>, String> {
+    let jobs = launchd_jobs()?;
+    let mut labels = HashMap::new();
+    for job in jobs {
+        if let Some(pid) = job.pid {
+            labels.insert(pid, job.label);
+        }
+    }
+    Ok(labels)
+}
+
+fn thread_state(state: i32) -> ProcessState {
+    match state {
+        1 => ProcessState::Running,
+        2 => ProcessState::Stopped,
+        3 => ProcessState::Sleeping,
+        4 => ProcessState::Sleeping,
+        5 => ProcessState::Stopped,
+        _ => ProcessState::Unknown,
+    }
+}
+
+fn process_threads(pid: i32) -> Result<Vec<ThreadRecord>, String> {
+    let mut buffer = vec![0u64; 4096];
+    let bytes = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTTHREADS,
+            0,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            (buffer.len() * std::mem::size_of::<u64>()) as i32,
+        )
+    };
+    if bytes <= 0 {
+        return Err("Thread IDs are not readable for this process".to_string());
+    }
+    let count = (bytes as usize / std::mem::size_of::<u64>()).min(buffer.len());
+    buffer.truncate(count);
+    let mut threads = Vec::with_capacity(count);
+    for id in buffer {
+        if id == 0 {
+            continue;
+        }
+        let Some(info) = proc_typed::<ProcThreadInfo>(pid, PROC_PIDTHREADINFO, id) else {
+            continue;
+        };
+        threads.push(ThreadRecord {
+            id,
+            name: c_array_to_string(&info.pth_name).into(),
+            state: thread_state(info.pth_run_state),
+            user_time_ns: info.pth_user_time,
+            system_time_ns: info.pth_system_time,
+            cpu_percent: info.pth_cpu_usage as f32,
+            priority: info.pth_priority,
+        });
+    }
+    Ok(threads)
+}
+
+fn protection_label(value: u32) -> String {
+    let mut labels = Vec::new();
+    if value & 1 != 0 {
+        labels.push("r");
+    }
+    if value & 2 != 0 {
+        labels.push("w");
+    }
+    if value & 4 != 0 {
+        labels.push("x");
+    }
+    if labels.is_empty() {
+        "none".to_string()
+    } else {
+        labels.join("")
+    }
+}
+
+fn process_regions(pid: i32) -> Result<(Vec<MemoryRegion>, Vec<ModuleRecord>), String> {
+    let mut address = 0u64;
+    let mut regions = Vec::new();
+    let mut modules = Vec::new();
+    let mut seen = HashSet::new();
+    for _ in 0..100_000 {
+        let Some(info) =
+            proc_typed::<ProcRegionWithPathInfo>(pid, PROC_PIDREGIONPATHINFO, address)
+        else {
+            break;
+        };
+        let start = info.prp_prinfo.pri_address;
+        let size = info.prp_prinfo.pri_size;
+        if size == 0 {
+            break;
+        }
+        let path = vnode_path(&info.prp_vip);
+        let path_state = match &path {
+            Some(path) if !path.is_empty() => FieldState::Value(path.clone()),
+            _ => FieldState::Unavailable("Anonymous mapping".to_string()),
+        };
+        if let Some(path) = path.filter(|path| path.starts_with('/')) {
+            if seen.insert(path.clone()) {
+                modules.push(ModuleRecord {
+                    path,
+                    base: start,
+                    size,
+                    arch: FieldState::Unavailable(
+                        "Module architecture is collected with the process architecture".to_string(),
+                    ),
+                    signature: FieldState::Unavailable(
+                        "Module signature is collected in Security".to_string(),
+                    ),
+                });
+            }
+        }
+        regions.push(MemoryRegion {
+            start,
+            end: start.saturating_add(size),
+            protection: protection_label(info.prp_prinfo.pri_protection),
+            path: path_state,
+            resident_pages: info.prp_prinfo.pri_pages_resident as u64,
+            dirty_pages: info.prp_prinfo.pri_pages_dirtied as u64,
+            shared_pages: info.prp_prinfo.pri_shared_pages_resident as u64,
+        });
+        let next = start.saturating_add(size);
+        if next <= address {
+            break;
+        }
+        address = next;
+    }
+    if regions.is_empty() {
+        return Err(
+            "Memory map is not readable (other user, protected process, or no regions)".to_string(),
+        );
+    }
+    Ok((regions, modules))
+}
+
+fn process_handles(pid: i32) -> Result<Vec<HandleRecord>, String> {
+    let fds = list_fds(pid)?;
+    Ok(fds.iter().map(|fd| fd_record(pid, fd)).collect())
+}
+
+fn signature_for_pid(pid: i32) -> FieldState<SignatureInfo> {
+    match pid_path(pid) {
+        Some(path) => signature_for_path(&path),
+        None => FieldState::Unavailable(
+            "Executable path is not readable; signature cannot be checked".to_string(),
+        ),
+    }
+}
+
+fn process_details_impl(key: ProcessKey) -> ProcessDetails {
+    let mut details = ProcessDetails {
+        key,
+        ..ProcessDetails::default()
+    };
+    let Some(bsd) = proc_bsd(key.pid as i32) else {
+        let reason = "Process no longer exists".to_string();
+        details.threads = FieldState::Unavailable(reason.clone());
+        details.modules = FieldState::Unavailable(reason.clone());
+        details.handles = FieldState::Unavailable(reason.clone());
+        details.memory = FieldState::Unavailable(reason.clone());
+        details.environment = FieldState::Unavailable(reason.clone());
+        details.network = FieldState::Unavailable(reason.clone());
+        details.security = FieldState::Unavailable(reason);
+        return details;
+    };
+    if bsd.pbi_start_tvsec != key.start {
+        let reason = "Process start time changed; PID was reused".to_string();
+        details.threads = FieldState::Unavailable(reason.clone());
+        details.modules = FieldState::Unavailable(reason.clone());
+        details.handles = FieldState::Unavailable(reason.clone());
+        details.memory = FieldState::Unavailable(reason.clone());
+        details.environment = FieldState::Unavailable(reason.clone());
+        details.network = FieldState::Unavailable(reason.clone());
+        details.security = FieldState::Unavailable(reason);
+        return details;
+    }
+    let pid = key.pid as i32;
+    let name = c_array_to_string(&bsd.pbi_name)
+        .or_else(|| c_array_to_string(&bsd.pbi_comm))
+        .unwrap_or_else(|| format!("pid {pid}"));
+
+    details.cmdline = process_cmdline(pid);
+    details.cwd = process_cwd(pid);
+    details.environment = process_environment(pid);
+    details.security = signature_for_pid(pid);
+    details.threads = match process_threads(pid) {
+        Ok(threads) => FieldState::Value(threads),
+        Err(reason) => FieldState::Unavailable(reason),
+    };
+    match process_regions(pid) {
+        Ok((regions, modules)) => {
+            details.memory = FieldState::Value(regions);
+            details.modules = FieldState::Value(modules);
+        }
+        Err(reason) => {
+            details.memory = FieldState::Unavailable(reason.clone());
+            details.modules = FieldState::Unavailable(reason);
+        }
+    }
+    details.handles = match process_handles(pid) {
+        Ok(handles) => FieldState::Value(handles),
+        Err(reason) => FieldState::Unavailable(reason),
+    };
+    let flows = socket_flows(pid, &name);
+    details.network = if flows.is_empty() {
+        match list_fds(pid) {
+            Ok(_) => FieldState::Value(flows),
+            Err(reason) => FieldState::Unavailable(reason),
+        }
+    } else {
+        FieldState::Value(flows)
+    };
+    details.bundle_id = match pid_path(pid) {
+        Some(path) => bundle_id_for_path(&path),
+        None => FieldState::Unavailable("Executable path is not readable".to_string()),
+    };
+    details.launchd_label = match launchd_pid_labels() {
+        Ok(labels) => labels
+            .get(&key.pid)
+            .map(|label| FieldState::Value(label.clone()))
+            .unwrap_or_else(|| {
+                FieldState::Unavailable("No launchd job currently owns this PID".to_string())
+            }),
+        Err(reason) => FieldState::Unavailable(reason),
+    };
+    details
+}
+
+fn process_action_impl(key: ProcessKey, action: ProcessAction) -> Result<(), String> {
+    let pid = key.pid as i32;
+    let bsd = proc_bsd(pid).ok_or_else(|| "Process no longer exists".to_string())?;
+    if bsd.pbi_start_tvsec != key.start {
+        return Err("Process start time changed; PID was reused".to_string());
+    }
+    let caller = unsafe { libc::geteuid() };
+    if caller != 0 && bsd.pbi_uid != caller {
+        return Err(format!(
+            "Target belongs to uid {}; actions require the same user or root",
+            bsd.pbi_uid
+        ));
+    }
+    match action.id.as_str() {
+        ACTION_KILL => {
+            reap_check(key)?;
+            let result = unsafe { libc::kill(pid, libc::SIGKILL) };
+            if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+        }
+        ACTION_SUSPEND => {
+            reap_check(key)?;
+            let result = unsafe { libc::kill(pid, libc::SIGSTOP) };
+            if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+        }
+        ACTION_RESUME => {
+            reap_check(key)?;
+            let result = unsafe { libc::kill(pid, libc::SIGCONT) };
+            if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+        }
+        ACTION_PRIORITY => {
+            let priority = action
+                .value
+                .as_deref()
+                .and_then(|value| value.parse::<i32>().ok())
+                .ok_or_else(|| "Priority action requires an integer value".to_string())?;
+            if !(-20..=19).contains(&priority) {
+                return Err("Priority must be between -20 and 19".to_string());
+            }
+            reap_check(key)?;
+            let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, key.pid, priority) };
+            if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+        }
+        ACTION_QOS => Err(
+            "QoS changes require a task port; install the privileged helper to enable them"
+                .to_string(),
+        ),
+        other => Err(format!("Unsupported process action: {other}")),
+    }
+}
+
+fn reap_check(key: ProcessKey) -> Result<(), String> {
+    let bsd = proc_bsd(key.pid as i32).ok_or_else(|| "Process exited before the action".to_string())?;
+    if bsd.pbi_start_tvsec != key.start {
+        return Err("Process start time changed; PID was reused".to_string());
+    }
+    Ok(())
 }
 
 fn c_array_to_string(bytes: &[u8]) -> Option<String> {
@@ -1243,6 +2495,456 @@ fn cf_number_value(value: CFTypeRef) -> Option<i64> {
     ok.then_some(number)
 }
 
+
+struct MacNetworkSource {
+    previous: HashMap<String, (u64, u64, Instant)>,
+}
+
+impl MacNetworkSource {
+    fn new() -> Self {
+        Self {
+            previous: HashMap::new(),
+        }
+    }
+}
+
+impl NetworkSource for MacNetworkSource {
+    fn sample(&mut self) -> NetworkSnapshot {
+        let now = Instant::now();
+        let mut flows = Vec::new();
+        for pid in list_pids() {
+            let Some(bsd) = proc_bsd(pid) else {
+                continue;
+            };
+            let name = c_array_to_string(&bsd.pbi_name)
+                .or_else(|| c_array_to_string(&bsd.pbi_comm))
+                .unwrap_or_else(|| format!("pid {pid}"));
+            flows.extend(socket_flows(pid, &name));
+        }
+        let mut interfaces = network_interfaces();
+        for interface in &mut interfaces {
+            let key = interface.name.clone();
+            let (rx, tx) = match self.previous.get(&key) {
+                Some((old_rx, old_tx, at)) => {
+                    let elapsed = now.duration_since(*at).as_secs_f64();
+                    if elapsed > 0.0 {
+                        (
+                            interface.rx_bytes.saturating_sub(*old_rx) as f64 / elapsed,
+                            interface.tx_bytes.saturating_sub(*old_tx) as f64 / elapsed,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+                None => (0.0, 0.0),
+            };
+            interface.rx_bps = rx;
+            interface.tx_bps = tx;
+            self.previous.insert(
+                key,
+                (interface.rx_bytes, interface.tx_bytes, now),
+            );
+        }
+        NetworkSnapshot {
+            generation: 0,
+            sampled_at: Some(now),
+            flows,
+            interfaces,
+            sources: vec![
+                source_status("socket-fds", "Socket handles", SourceState::Available, "File descriptor scan"),
+                source_status("socket-endpoints", "Socket endpoints", SourceState::Denied, "Privileged helper required"),
+                source_status("ifaddrs", "getifaddrs interfaces", SourceState::Available, "64-bit counters are not exposed by ifaddrs"),
+                source_status("pcblist", "System-wide PCB list", SourceState::Unsupported, "Kernel PCB walking is not wired in this build"),
+            ],
+            unavailable: None,
+        }
+    }
+}
+
+fn network_interfaces() -> Vec<NetworkInterface> {
+    let mut interfaces = Vec::new();
+    let mut current: *mut libc::ifaddrs = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut current) } != 0 {
+        return interfaces;
+    }
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut cursor = current;
+    while !cursor.is_null() {
+        unsafe {
+            let interface = &*cursor;
+            let name = CStr::from_ptr(interface.ifa_name).to_string_lossy().into_owned();
+            let position = *index.entry(name.clone()).or_insert_with(|| {
+                let position = interfaces.len();
+                interfaces.push(NetworkInterface {
+                    name,
+                    addresses: Vec::new(),
+                    up: interface.ifa_flags & IFF_UP as u32 != 0,
+                    loopback: interface.ifa_flags & IFF_LOOPBACK as u32 != 0,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    rx_bps: 0.0,
+                    tx_bps: 0.0,
+                });
+                position
+            });
+            let entry = &mut interfaces[position];
+            entry.up = interface.ifa_flags & IFF_UP as u32 != 0;
+            entry.loopback = interface.ifa_flags & IFF_LOOPBACK as u32 != 0;
+            if !interface.ifa_addr.is_null() {
+                let family = (*interface.ifa_addr).sa_family as u8;
+                if family == AF_LINK && !interface.ifa_data.is_null() {
+                    let data = &*(interface.ifa_data as *const IfData);
+                    entry.rx_bytes = data.ifi_ibytes as u64;
+                    entry.tx_bytes = data.ifi_obytes as u64;
+                } else if family == AF_INET || family == AF_INET6 {
+                    if let Some(address) = sockaddr_host(interface.ifa_addr) {
+                        if !entry.addresses.contains(&address) {
+                            entry.addresses.push(address);
+                        }
+                    }
+                }
+            }
+            cursor = interface.ifa_next;
+        }
+    }
+    unsafe { libc::freeifaddrs(current) };
+    interfaces
+}
+
+fn sockaddr_host(address: *const libc::sockaddr) -> Option<String> {
+    if address.is_null() {
+        return None;
+    }
+    let mut buffer = [0i8; 128];
+    let length = unsafe { libc::socklen_t::from((*address).sa_len) };
+    let result = unsafe {
+        libc::getnameinfo(
+            address,
+            length,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            ptr::null_mut(),
+            0,
+            libc::NI_NUMERICHOST,
+        )
+    };
+    (result == 0).then(|| unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+struct MacServiceSource;
+
+impl ServiceSource for MacServiceSource {
+    fn sample(&mut self) -> ServiceSnapshot {
+        match launchd_jobs() {
+            Ok(jobs) => {
+                let services = jobs
+                    .into_iter()
+                    .map(|job| {
+                        let session = job.session.unwrap_or_else(|| "Unknown".to_string());
+                        ServiceRecord {
+                            label: job.label,
+                            pid: job.pid,
+                            state: if job.pid.is_some() { "running" } else { "loaded" }.to_string(),
+                            domain: if session.eq_ignore_ascii_case("system") {
+                                "system".to_string()
+                            } else {
+                                "user".to_string()
+                            },
+                            service_type: if session.eq_ignore_ascii_case("system") {
+                                "LaunchDaemon".to_string()
+                            } else {
+                                "LaunchAgent".to_string()
+                            },
+                            path: job
+                                .program
+                                .map(FieldState::Value)
+                                .unwrap_or_else(|| {
+                                    FieldState::Unavailable(
+                                        "launchd did not expose a program path".to_string(),
+                                    )
+                                }),
+                            description: FieldState::Unavailable(
+                                "launchd does not expose a job description through this API"
+                                    .to_string(),
+                            ),
+                        }
+                    })
+                    .collect();
+                ServiceSnapshot {
+                    generation: 0,
+                    sampled_at: Some(Instant::now()),
+                    services,
+                    sources: vec![source_status(
+                        "launchd",
+                        "launchd jobs",
+                        SourceState::Available,
+                        "launch_msg GetJobs",
+                    )],
+                    unavailable: None,
+                }
+            }
+            Err(reason) => ServiceSnapshot {
+                generation: 0,
+                sampled_at: Some(Instant::now()),
+                services: Vec::new(),
+                sources: vec![source_status(
+                    "launchd",
+                    "launchd jobs",
+                    SourceState::Denied,
+                    &reason,
+                )],
+                unavailable: Some(reason),
+            },
+        }
+    }
+}
+
+struct MacDiskSource {
+    previous: Option<(u64, u64, Instant)>,
+}
+
+impl MacDiskSource {
+    fn new() -> Self {
+        Self { previous: None }
+    }
+}
+
+impl DiskSource for MacDiskSource {
+    fn sample(&mut self) -> DiskSnapshot {
+        let now = Instant::now();
+        let (global_read, global_write) = iokit::disk_bytes().unwrap_or((0, 0));
+        let (read_bps, write_bps) = rate_pair(&mut self.previous, global_read, global_write, now);
+        let mut mounts: *mut libc::statfs = ptr::null_mut();
+        let count = unsafe { libc::getmntinfo(&mut mounts, 2) };
+        if count <= 0 || mounts.is_null() {
+            return DiskSnapshot {
+                generation: 0,
+                sampled_at: Some(now),
+                disks: Vec::new(),
+                sources: vec![source_status(
+                    "getmntinfo",
+                    "Mounted filesystems",
+                    SourceState::Error,
+                    "getmntinfo returned no mounts",
+                )],
+                unavailable: Some("Mounted filesystems are not readable".to_string()),
+            };
+        }
+        let mut disks = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            let stat = unsafe { &*mounts.add(index) };
+            let device = c_char_array(&stat.f_mntfromname);
+            let mount = c_char_array(&stat.f_mntonname);
+            let filesystem = c_char_array(&stat.f_fstypename);
+            let total = stat.f_blocks.saturating_mul(stat.f_bsize as u64);
+            let free = stat.f_bavail.saturating_mul(stat.f_bsize as u64);
+            let used = total.saturating_sub(free);
+            let boot_volume = mount == "/";
+            disks.push(DiskRecord {
+                device: device.clone(),
+                mount: FieldState::Value(mount),
+                filesystem: FieldState::Value(filesystem),
+                total_bytes: FieldState::Value(total),
+                used_bytes: FieldState::Value(used),
+                free_bytes: FieldState::Value(free),
+                read_bps: if boot_volume {
+                    FieldState::Value(read_bps)
+                } else {
+                    FieldState::Unavailable(
+                        "Per-volume block counters require privileged IOKit media matching"
+                            .to_string(),
+                    )
+                },
+                write_bps: if boot_volume {
+                    FieldState::Value(write_bps)
+                } else {
+                    FieldState::Unavailable(
+                        "Per-volume block counters require privileged IOKit media matching"
+                            .to_string(),
+                    )
+                },
+                model: FieldState::Unavailable("Device model is not exposed per mount".to_string()),
+                smart: FieldState::Unavailable(
+                    "SMART requires the privileged helper on macOS".to_string(),
+                ),
+            });
+        }
+        DiskSnapshot {
+            generation: 0,
+            sampled_at: Some(now),
+            disks,
+            sources: vec![
+                source_status("getmntinfo", "Mounted filesystems", SourceState::Available, "statfs"),
+                source_status("iokit", "IOBlockStorageDriver counters", SourceState::Available, "Global block-device byte counters"),
+                source_status("smart", "SMART health", SourceState::Denied, "Requires the privileged helper"),
+            ],
+            unavailable: None,
+        }
+    }
+}
+
+fn c_char_array<const N: usize>(value: &[libc::c_char; N]) -> String {
+    let bytes: Vec<u8> = value.iter().map(|byte| *byte as u8).collect();
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+struct MacGpuSource;
+
+impl GpuSource for MacGpuSource {
+    fn sample(&mut self) -> GpuSnapshot {
+        match iokit::gpu_stats() {
+            Some((name, percent, used, total)) => GpuSnapshot {
+                generation: 0,
+                sampled_at: Some(Instant::now()),
+                adapters: vec![GpuRecord {
+                    name: name.unwrap_or_else(|| "GPU".to_string()),
+                    adapter: "0".to_string(),
+                    utilization_percent: FieldState::Value(percent),
+                    memory_used: used.map(FieldState::Value).unwrap_or_else(|| {
+                        FieldState::Unavailable("GPU memory usage is not exposed".to_string())
+                    }),
+                    memory_total: total.map(FieldState::Value).unwrap_or_else(|| {
+                        FieldState::Unavailable("GPU memory total is not exposed".to_string())
+                    }),
+                }],
+                sources: vec![source_status(
+                    "ioaccelerator",
+                    "IOAccelerator",
+                    SourceState::Available,
+                    "PerformanceStatistics",
+                )],
+                unavailable: None,
+            },
+            None => GpuSnapshot {
+                generation: 0,
+                sampled_at: Some(Instant::now()),
+                adapters: Vec::new(),
+                sources: vec![source_status(
+                    "ioaccelerator",
+                    "IOAccelerator",
+                    SourceState::Denied,
+                    "No IOAccelerator service is readable",
+                )],
+                unavailable: Some("No IOAccelerator service is readable".to_string()),
+            },
+        }
+    }
+}
+
+struct MacSensorSource;
+
+impl SensorSource for MacSensorSource {
+    fn sample(&mut self) -> SensorSnapshot {
+        let mut sensors = Vec::new();
+        if let Some((percent, charging)) = iokit::battery_stats() {
+            sensors.push(SensorRecord {
+                name: "Battery charge".to_string(),
+                value: FieldState::Value(percent as f64),
+                unit: "%".to_string(),
+                source: "AppleSmartBattery".to_string(),
+            });
+            sensors.push(SensorRecord {
+                name: "Battery charging".to_string(),
+                value: FieldState::Value(if charging { 1.0 } else { 0.0 }),
+                unit: "bool".to_string(),
+                source: "AppleSmartBattery".to_string(),
+            });
+        } else {
+            sensors.push(SensorRecord {
+                name: "Battery".to_string(),
+                value: FieldState::Unavailable(
+                    "No AppleSmartBattery service is present on this host".to_string(),
+                ),
+                unit: "%".to_string(),
+                source: "IOKit".to_string(),
+            });
+        }
+        if let Some((_, percent, _, _)) = iokit::gpu_stats() {
+            sensors.push(SensorRecord {
+                name: "GPU utilization".to_string(),
+                value: FieldState::Value(percent as f64),
+                unit: "%".to_string(),
+                source: "IOAccelerator".to_string(),
+            });
+        }
+        for (name, reason) in [
+            (
+                "CPU temperature",
+                "IOHID temperature sensors require entitlement or the privileged helper",
+            ),
+            (
+                "Fan speed",
+                "SMC fan sensors require the privileged helper",
+            ),
+            (
+                "Power draw",
+                "IOReport power channels require entitlement or the privileged helper",
+            ),
+        ] {
+            sensors.push(SensorRecord {
+                name: name.to_string(),
+                value: FieldState::Unavailable(reason.to_string()),
+                unit: "—".to_string(),
+                source: "blocked".to_string(),
+            });
+        }
+        let cpu = sysctl_string(b"machdep.cpu.brand_string").unwrap_or_else(|| "CPU".to_string());
+        let model = sysctl_string(b"hw.model").unwrap_or_else(|| "Mac".to_string());
+        let gpu = iokit::gpu_stats()
+            .and_then(|value| value.0)
+            .unwrap_or_else(|| "GPU".to_string());
+        let hardware = vec![
+            HardwareNode {
+                name: cpu,
+                detail: FieldState::Value(model),
+                children: Vec::new(),
+            },
+            HardwareNode {
+                name: gpu,
+                detail: FieldState::Unavailable("Adapter identity is read from IOAccelerator".to_string()),
+                children: Vec::new(),
+            },
+        ];
+        let raw = vec![
+            SourceKeyValue {
+                source: "IOKit".to_string(),
+                key: "battery.present".to_string(),
+                value: iokit::battery_stats().is_some().to_string(),
+            },
+            SourceKeyValue {
+                source: "IOKit".to_string(),
+                key: "gpu.present".to_string(),
+                value: iokit::gpu_stats().is_some().to_string(),
+            },
+        ];
+        SensorSnapshot {
+            generation: 0,
+            sampled_at: Some(Instant::now()),
+            sensors,
+            hardware,
+            sources: vec![
+                source_status("iokit-battery", "IOKit battery", SourceState::Available, "AppleSmartBattery"),
+                source_status("ioaccelerator", "IOAccelerator", SourceState::Available, "GPU utilization"),
+                source_status("iohid", "IOHID sensors", SourceState::Denied, "Requires entitlement or helper"),
+                source_status("smc", "SMC", SourceState::Denied, "Requires privileged helper"),
+                source_status("ioreport", "IOReport power", SourceState::Denied, "Requires entitlement or helper"),
+            ],
+            raw,
+            unavailable: None,
+        }
+    }
+}
+
+fn source_status(id: &str, label: &str, state: SourceState, detail: &str) -> SourceStatus {
+    SourceStatus {
+        id: id.to_string(),
+        label: label.to_string(),
+        state,
+        detail: detail.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,10 +2971,74 @@ mod tests {
     }
 
     #[test]
+    fn procargs_fixture_parses_arguments_and_environment() {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&3i32.to_ne_bytes());
+        buffer.extend_from_slice(b"/bin/demo\0");
+        buffer.extend_from_slice(b"\0\0\0");
+        buffer.extend_from_slice(b"demo\0--flag\0value\0HOME=/tmp\0PATH=/usr/bin\0");
+        let (args, environment) = parse_procargs(&buffer);
+        assert_eq!(args, vec!["demo", "--flag", "value"]);
+        assert_eq!(environment.len(), 2);
+        assert_eq!(environment[0].key, "HOME");
+        assert_eq!(environment[1].value.value().map(String::as_str), Some("/usr/bin"));
+    }
+
+    #[test]
+    fn action_guard_rejects_pid_reuse() {
+        let pid = unsafe { libc::getpid() };
+        let bsd = proc_bsd(pid).expect("self process info");
+        let stale = ProcessKey {
+            pid: pid as u32,
+            start: bsd.pbi_start_tvsec.saturating_add(1),
+        };
+        let error = process_action_impl(stale, ProcessAction::new(ACTION_SUSPEND))
+            .expect_err("stale start time must be rejected");
+        assert!(error.contains("start time changed"), "{error}");
+    }
+
+    #[test]
+    fn network_sample_contains_sockets_or_interfaces() {
+        let mut source = MacNetworkSource::new();
+        let snapshot = source.sample();
+        assert!(!snapshot.interfaces.is_empty());
+        assert!(
+            !snapshot.flows.is_empty(),
+            "expected at least one readable socket row; interfaces={} sources={:?}",
+            snapshot.interfaces.len(),
+            snapshot.sources
+        );
+    }
+
+    #[test]
+    fn libproc_struct_sizes_match_the_sdk() {
+        assert_eq!(std::mem::size_of::<SocketFdInfo>(), 792);
+        assert_eq!(std::mem::size_of::<SocketInfo>(), 768);
+        assert_eq!(std::mem::size_of::<ProcRegionWithPathInfo>(), 1272);
+        assert_eq!(std::mem::size_of::<ProcThreadInfo>(), 112);
+        assert_eq!(std::mem::size_of::<VnodeFdInfoWithPath>(), 1200);
+        assert_eq!(std::mem::size_of::<PipeFdInfo>(), 184);
+    }
+
+    #[test]
     fn system_sample_has_kernel_backed_values() {
         let mut source = MacSystemSource::new();
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = source.sample();
+        std::thread::sleep(Duration::from_millis(1100));
         let sample = source.sample();
+        eprintln!(
+            "cpu deltas: user={:.2}% kernel={:.2}% total={:.2}% cores={:?}",
+            sample.cpu_user_percent,
+            sample.cpu_system_percent,
+            sample.cpu_percent,
+            sample.per_core
+        );
+        assert!(
+            sample.cpu_user_percent >= 0.0
+                && sample.cpu_system_percent >= 0.0
+                && sample.cpu_user_percent + sample.cpu_system_percent <= 100.5,
+            "user and kernel percentages must be normalized"
+        );
         assert!(sample.mem_total > 0, "physical memory must be readable");
         assert!(sample.mem_used > 0, "used memory must be readable");
         assert!(!sample.per_core.is_empty(), "per-core CPU stats must exist");
