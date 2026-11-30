@@ -6576,7 +6576,9 @@ struct MonitorView {
     gpu_history: HashMap<String, VecDeque<f32>>,
     npu_history: HashMap<String, VecDeque<f32>>,
     sensor_history: HashMap<String, VecDeque<f32>>,
-    last_sensor_sample: Option<Instant>,
+    power_history: VecDeque<f32>,
+    thermal_history: VecDeque<f32>,
+    last_sensor_generation: u64,
     last_sensor_rows: Vec<uninformer_model::SensorRecord>,
     last_sensor_seen: Option<Instant>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
@@ -6671,7 +6673,9 @@ impl MonitorView {
             gpu_history: HashMap::new(),
             npu_history: HashMap::new(),
             sensor_history: HashMap::new(),
-            last_sensor_sample: None,
+            power_history: VecDeque::new(),
+            thermal_history: VecDeque::new(),
+            last_sensor_generation: u64::MAX,
             last_sensor_rows: Vec::new(),
             last_sensor_seen: None,
             network_history: HashMap::new(),
@@ -7509,10 +7513,10 @@ fn history_slice(values: &[f32], range: u64) -> Vec<f32> {
 
 fn record_sensor_history(view: &mut MonitorView) {
     let sensors = view.stores.sensors.load_full();
-    if sensors.sampled_at == view.last_sensor_sample || sensors.sampled_at.is_none() {
+    if sensors.generation == view.last_sensor_generation {
         return;
     }
-    view.last_sensor_sample = sensors.sampled_at;
+    view.last_sensor_generation = sensors.generation;
     for sensor in &sensors.sensors {
         if let Some(value) = sensor.value.value().copied() {
             let history = view.sensor_history.entry(sensor.name.clone()).or_default();
@@ -7878,6 +7882,29 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         .last_sensor_seen
         .map(|at| at.elapsed().as_secs())
         .unwrap_or(0);
+    if let Some(value) = sensors
+        .sensors
+        .iter()
+        .find(|sensor| sensor.name.contains("PSTR"))
+        .and_then(|sensor| sensor.value.value().copied())
+    {
+        view.power_history.push_back(value as f32);
+        while view.power_history.len() > 3600 {
+            view.power_history.pop_front();
+        }
+    }
+    let max_temp = sensors
+        .sensors
+        .iter()
+        .filter(|sensor| sensor.unit.contains('C') || sensor.unit.contains('°'))
+        .filter_map(|sensor| sensor.value.value().copied())
+        .fold(f32::NEG_INFINITY, |acc, value| acc.max(value as f32));
+    if max_temp.is_finite() {
+        view.thermal_history.push_back(max_temp);
+        while view.thermal_history.len() > 3600 {
+            view.thermal_history.pop_front();
+        }
+    }
     let mut thermal_series = Vec::new();
     for sensor in sensors
         .sensors
@@ -7897,6 +7924,16 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                 });
             }
         }
+    }
+    if thermal_series.is_empty() && view.thermal_history.len() >= 2 {
+        thermal_series.push(ChartSeries {
+            name: "Max temperature".into(),
+            values: slice_last(
+                &view.thermal_history.iter().copied().collect::<Vec<_>>(),
+                range,
+            ),
+            color: palette.io_write,
+        });
     }
     if thermal_series.is_empty() {
         let source: Vec<Vec<f32>> = if !history.sensors.is_empty() {
@@ -8013,14 +8050,10 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             .or_else(|| sample.system_power_watts.map(|value| format!("{value:.1} W")))
             .unwrap_or_else(|| "Power unavailable".into()),
         series: {
-            let values = sensors
-                .sensors
-                .iter()
-                .find(|sensor| sensor.name.contains("PSTR"))
-                .and_then(|sensor| history.sensors.get(&sensor.name))
-                .map(|values| slice_last(values, range))
-                .filter(|values| values.len() >= 2)
-                .unwrap_or_else(|| history_slice(&history.battery_power, range));
+            let values = slice_last(
+                &view.power_history.iter().copied().collect::<Vec<_>>(),
+                range,
+            );
             if values.len() >= 2 {
                 vec![ChartSeries { name: "System power".into(), values, color: palette.io_read }]
             } else {

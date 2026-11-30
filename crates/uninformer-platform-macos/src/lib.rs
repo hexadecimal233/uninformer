@@ -3780,20 +3780,22 @@ struct MacGpuSource {
 
 impl MacGpuSource {
     fn new() -> Self {
-        let temperature_keys = smc::SharedSmc::keys(std::time::Duration::from_secs(3))
-            .map(|keys| {
-                keys.into_iter()
-                    .filter(|key| key.starts_with("Tg"))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
         Self {
-            temperature_keys,
+            temperature_keys: Vec::new(),
             ioreport: ioreport::IoReportSampler::new(),
         }
     }
 
     fn temperature(&mut self) -> Option<f32> {
+        if self.temperature_keys.is_empty() {
+            self.temperature_keys = smc::SharedSmc::keys(std::time::Duration::from_secs(3))
+                .map(|keys| {
+                    keys.into_iter()
+                        .filter(|key| key.starts_with("Tg"))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+        }
         let mut hottest: Option<f64> = None;
         for key in &self.temperature_keys {
             if let Some((value, _)) = smc::SharedSmc::cached(key) {
@@ -4019,6 +4021,7 @@ struct MacSensorSource {
     ioreport: ioreport::IoReportSampler,
     extrema: HashMap<String, (f64, f64)>,
     raw_cache: Option<(Instant, Vec<SourceKeyValue>)>,
+    known_keys: Vec<String>,
 }
 
 impl MacSensorSource {
@@ -4027,13 +4030,21 @@ impl MacSensorSource {
             ioreport: ioreport::IoReportSampler::new(),
             extrema: HashMap::new(),
             raw_cache: None,
+            known_keys: Vec::new(),
         }
     }
 
-    fn smc_number(key: &str) -> Option<f64> {
-        smc::SharedSmc::read_number(key, std::time::Duration::from_millis(300))
-            .ok()
-            .or_else(|| smc::SharedSmc::cached(key).map(|(value, _)| value))
+    fn smc_number(key: &str, degraded: &mut bool) -> Option<f64> {
+        if *degraded {
+            return smc::SharedSmc::cached(key).map(|(value, _)| value);
+        }
+        match smc::SharedSmc::read_number(key, std::time::Duration::from_millis(150)) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                *degraded = true;
+                smc::SharedSmc::cached(key).map(|(value, _)| value)
+            }
+        }
     }
 
     fn record(
@@ -4072,17 +4083,24 @@ impl MacSensorSource {
 
     fn smc_sensors(&mut self, sensors: &mut Vec<SensorRecord>, raw: &mut Vec<SourceKeyValue>, now: Instant) -> (usize, usize) {
         let keys = match smc::SharedSmc::keys(std::time::Duration::from_secs(3)) {
-            Ok(keys) => keys,
+            Ok(keys) => {
+                self.known_keys = keys.clone();
+                keys
+            }
             Err(error) => {
                 raw.push(SourceKeyValue {
                     source: "AppleSMC".to_string(),
                     key: "inventory.error".to_string(),
                     value: error.to_string(),
                 });
-                return (0, 0);
+                self.known_keys.clone()
             }
         };
+        if keys.is_empty() {
+            return (0, 0);
+        }
         let key_count = keys.len();
+        let mut degraded = false;
         let mut selected = 0usize;
         let mut temperatures = Vec::new();
         let mut power_fixed = Vec::new();
@@ -4100,7 +4118,7 @@ impl MacSensorSource {
             // Temperatures: T* except T*SP setpoints. Values outside 5..125 C
             // are not temperatures and stay visible only in raw diagnostics.
             if key.starts_with('T') && &key[2..] != "SP" {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (5.0..=125.0).contains(&value) {
                         known.insert(key.clone());
                         temperatures.push((key.clone(), value));
@@ -4110,7 +4128,7 @@ impl MacSensorSource {
                 continue;
             }
             if matches!(key.as_str(), "PSTR" | "PDTR" | "PPBR") {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (0.0..=500.0).contains(&value) {
                         known.insert(key.clone());
                         power_fixed.push((key.clone(), value));
@@ -4120,7 +4138,7 @@ impl MacSensorSource {
                 continue;
             }
             if key.starts_with('P') {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (0.0..=500.0).contains(&value) {
                         power_candidates.push((key.clone(), value));
                     }
@@ -4128,7 +4146,7 @@ impl MacSensorSource {
                 continue;
             }
             if key.starts_with('V') {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (0.0..=60.0).contains(&value) {
                         known.insert(key.clone());
                         voltages.insert(key[1..].to_string(), value);
@@ -4138,7 +4156,7 @@ impl MacSensorSource {
                 continue;
             }
             if key.starts_with('I') {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (0.0..=50.0).contains(&value) {
                         known.insert(key.clone());
                         currents.insert(key[1..].to_string(), value);
@@ -4148,7 +4166,7 @@ impl MacSensorSource {
                 continue;
             }
             if key == "FNum" {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     known.insert(key.clone());
                     fans.push((key.clone(), value, "count"));
                     selected += 1;
@@ -4156,7 +4174,7 @@ impl MacSensorSource {
                 continue;
             }
             if key.starts_with('F') && key.ends_with("Ac") {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (0.0..=15_000.0).contains(&value) {
                         known.insert(key.clone());
                         fans.push((key.clone(), value, "RPM"));
@@ -4166,7 +4184,7 @@ impl MacSensorSource {
                 continue;
             }
             if key.starts_with('F') && (key.ends_with("Mn") || key.ends_with("Mx")) {
-                if let Some(value) = Self::smc_number(key) {
+                if let Some(value) = Self::smc_number(key, &mut degraded) {
                     if (0.0..=15_000.0).contains(&value) {
                         known.insert(key.clone());
                         fans.push((key.clone(), value, "RPM limit"));
@@ -4210,10 +4228,11 @@ impl MacSensorSource {
 
         // Unknown keys stay visible in raw diagnostics. Reading all of them is
         // expensive (~90 ms), so refresh at most every 15 seconds.
-        let refresh = self
-            .raw_cache
-            .as_ref()
-            .is_none_or(|(at, _)| now.duration_since(*at) >= std::time::Duration::from_secs(15));
+        let refresh = !degraded
+            && self
+                .raw_cache
+                .as_ref()
+                .is_none_or(|(at, _)| now.duration_since(*at) >= std::time::Duration::from_secs(15));
         if refresh {
             let mut unknown = Vec::new();
             for key in &keys {
@@ -4866,6 +4885,48 @@ mod live_monitoring_tests {
         assert!(
             snapshot.raw.iter().any(|row| row.source == "AppleSMC"),
             "unknown SMC keys should remain in raw diagnostics"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires 30 s of live SMC/IOReport access"]
+    fn live_thirty_second_monitoring_is_stable() {
+        let mut sensor = MacSensorSource::new();
+        let mut system = MacSystemSource::new();
+        let mut temperature_hits = 0usize;
+        let mut power_hits = 0usize;
+        let mut last_uptime = 0u64;
+        let mut slowest_system = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let snapshot = sensor.sample();
+            if snapshot
+                .sensors
+                .iter()
+                .any(|sensor| sensor.category == "temperature" && sensor.value.value().is_some())
+            {
+                temperature_hits += 1;
+            }
+            if snapshot
+                .sensors
+                .iter()
+                .any(|sensor| sensor.key.as_deref() == Some("PSTR") && sensor.value.value().is_some())
+            {
+                power_hits += 1;
+            }
+            let started = Instant::now();
+            let sample = system.sample();
+            slowest_system = slowest_system.max(started.elapsed());
+            assert!(sample.mem_total > 0);
+            assert!(!sample.per_core.is_empty());
+            assert!(sample.uptime_secs >= last_uptime);
+            last_uptime = sample.uptime_secs;
+        }
+        assert!(temperature_hits >= 9, "temperature hits: {temperature_hits}");
+        assert!(power_hits >= 9, "PSTR hits: {power_hits}");
+        assert!(
+            slowest_system < std::time::Duration::from_millis(500),
+            "system sampler blocked for {slowest_system:?}"
         );
     }
 
