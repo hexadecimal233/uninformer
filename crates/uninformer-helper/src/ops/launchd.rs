@@ -1,13 +1,15 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 
-use uninformer_ipc::{LaunchdAction, LaunchdJob};
+use uninformer_ipc::{LaunchdAction, LaunchdJob, ServiceAction, ServiceScope};
 
 type LaunchData = *mut c_void;
 
 unsafe extern "C" {
     fn launch_msg(request: LaunchData) -> LaunchData;
+    fn launch_data_alloc(kind: i32) -> LaunchData;
     fn launch_data_new_string(value: *const c_char) -> LaunchData;
+    fn launch_data_dict_insert(dict: LaunchData, value: LaunchData, key: *const c_char) -> bool;
     fn launch_data_dict_lookup(dict: LaunchData, key: *const c_char) -> LaunchData;
     fn launch_data_dict_get_count(dict: LaunchData) -> usize;
     fn launch_data_dict_iterate(
@@ -106,22 +108,79 @@ fn lookup_string(dict: LaunchData, key: &CStr) -> Option<String> {
 }
 
 pub fn action(action: LaunchdAction, label: &str) -> Result<(), String> {
+    service_action(
+        match action {
+            LaunchdAction::Start => ServiceAction::Start,
+            LaunchdAction::Stop => ServiceAction::Stop,
+            LaunchdAction::Load => ServiceAction::Load,
+            LaunchdAction::Unload => ServiceAction::Unload,
+        },
+        label,
+        ServiceScope::System,
+    )
+}
+
+pub fn service_action(
+    action: ServiceAction,
+    label: &str,
+    scope: ServiceScope,
+) -> Result<(), String> {
     validate_label(label)?;
-    let key = match action {
-        LaunchdAction::Start => "StartJob",
-        LaunchdAction::Stop => "StopJob",
-        LaunchdAction::Load => "Load",
-        LaunchdAction::Unload => "Unload",
-    };
+    if scope == ServiceScope::User {
+        return Err(
+            "user-domain launchd actions must run in the user session; the system helper cannot address that bootstrap"
+                .to_string(),
+        );
+    }
+    match action {
+        ServiceAction::Restart => {
+            launchd_request(launchd_key(ServiceAction::Stop)?, label)?;
+            launchd_request(launchd_key(ServiceAction::Start)?, label)
+        }
+        ServiceAction::Enable | ServiceAction::Disable => {
+            Err("Enable/Disable are systemd-only service actions".to_string())
+        }
+        other => launchd_request(launchd_key(other)?, label),
+    }
+}
+
+fn launchd_key(action: ServiceAction) -> Result<&'static str, String> {
+    match action {
+        ServiceAction::Start => Ok("StartJob"),
+        ServiceAction::Stop => Ok("StopJob"),
+        ServiceAction::Load => Ok("Load"),
+        ServiceAction::Unload => Ok("Unload"),
+        ServiceAction::Restart | ServiceAction::Enable | ServiceAction::Disable => {
+            Err("service action has no single launch_msg key".to_string())
+        }
+    }
+}
+
+fn launchd_request(key: &str, label: &str) -> Result<(), String> {
     let key = CString::new(key).map_err(|_| "invalid launchd key".to_string())?;
     let label_c = CString::new(label).map_err(|_| "invalid launchd label".to_string())?;
-    let request = unsafe { launch_data_new_string(label_c.as_ptr()) };
+    let request = unsafe { launch_data_alloc(LAUNCH_DATA_DICTIONARY) };
     if request.is_null() {
-        return Err("launch_data_new_string(label) returned NULL".to_string());
+        return Err("launch_data_alloc(dictionary) returned NULL".to_string());
     }
-    // launchd's legacy text protocol accepts a plain string request for these
-    // keys. A dictionary with "Label" is used by newer system-domain XPC, not
-    // by launch_msg.
+    let type_value = unsafe { launch_data_new_string(key.as_ptr()) };
+    let handle_value = unsafe { launch_data_new_string(label_c.as_ptr()) };
+    if type_value.is_null() || handle_value.is_null() {
+        unsafe {
+            if !type_value.is_null() { launch_data_free(type_value); }
+            if !handle_value.is_null() { launch_data_free(handle_value); }
+            launch_data_free(request);
+        }
+        return Err("launch_data_new_string returned NULL".to_string());
+    }
+    let inserted = unsafe {
+        launch_data_dict_insert(request, type_value, c"type".as_ptr())
+            && launch_data_dict_insert(request, handle_value, c"handle".as_ptr())
+    };
+    if !inserted {
+        unsafe { launch_data_free(request) };
+        return Err("launch_data_dict_insert failed".to_string());
+    }
     let response = unsafe { launch_msg(request) };
     if response.is_null() {
         unsafe { launch_data_free(request) };
@@ -165,4 +224,32 @@ pub fn remove_plist(label: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(format!("/Library/LaunchDaemons/{label}.plist"));
     std::fs::remove_file(&path).map_err(|err| format!("remove {}: {err}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_actions_map_to_launch_msg_keys() {
+        assert_eq!(launchd_key(ServiceAction::Start).unwrap(), "StartJob");
+        assert_eq!(launchd_key(ServiceAction::Stop).unwrap(), "StopJob");
+        assert_eq!(launchd_key(ServiceAction::Load).unwrap(), "Load");
+        assert_eq!(launchd_key(ServiceAction::Unload).unwrap(), "Unload");
+        assert!(launchd_key(ServiceAction::Restart).is_err());
+    }
+
+    #[test]
+    fn user_scope_is_rejected_by_the_system_helper() {
+        let err = service_action(ServiceAction::Start, "com.example.job", ServiceScope::User)
+            .unwrap_err();
+        assert!(err.contains("user-domain"));
+    }
+
+    #[test]
+    fn launchd_labels_are_validated_without_shelling_out() {
+        assert!(validate_label("com.example.job").is_ok());
+        assert!(validate_label("bad label").is_err());
+        assert!(validate_label("bad/label").is_err());
+    }
 }

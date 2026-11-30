@@ -20,7 +20,12 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_MEMORY_READ: u32 = 16 * 1024 * 1024;
 pub const MAX_PACKET_RECORDS: u32 = 4096;
-pub const DEFAULT_TIMEOUT_MS: u32 = 30_000;
+/// Protocol default upper bound. Individual one-shot ops use shorter budgets.
+pub const DEFAULT_TIMEOUT_MS: u32 = 10_000;
+pub const CAPABILITY_TIMEOUT_MS: u32 = 5_000;
+pub const TASK_TIMEOUT_MS: u32 = 2_000;
+pub const SMART_TIMEOUT_MS: u32 = 5_000;
+pub const SERVICE_ACTION_TIMEOUT_MS: u32 = 10_000;
 
 // ── Capability model ────────────────────────────────────────────────────────
 
@@ -198,6 +203,7 @@ pub const OP_REGISTRY: &[OpDescriptor] = &[
     OpDescriptor { id: 42, name: "launchd_properties" },
     OpDescriptor { id: 43, name: "launchd_install_plist" },
     OpDescriptor { id: 44, name: "launchd_remove_plist" },
+    OpDescriptor { id: 45, name: "service_action" },
     OpDescriptor { id: 50, name: "endpoint_security" },
     OpDescriptor { id: 60, name: "packet_capture" },
 ];
@@ -212,6 +218,23 @@ pub fn op_name(id: u16) -> Option<&'static str> {
 pub enum LaunchdAction {
     Start,
     Stop,
+    Load,
+    Unload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServiceScope {
+    User,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+    Enable,
+    Disable,
     Load,
     Unload,
 }
@@ -249,6 +272,9 @@ pub enum RequestOp {
     SmartRead { device: String },
     LaunchdList,
     LaunchdAction { action: LaunchdAction, label: String },
+    /// Typed service control. macOS maps to launch_msg in the selected domain;
+    /// Linux maps to the systemd manager on the system/session bus.
+    ServiceAction { action: ServiceAction, name: String, scope: ServiceScope },
     EndpointSecurity { action: EsAction, events: Vec<u32> },
     PacketCapture {
         interface: String,
@@ -275,7 +301,9 @@ impl RequestOp {
             Self::SmcRead { .. } => Some(PrivilegedOp::SmcRead),
             Self::SmcWrite { .. } => Some(PrivilegedOp::SmcWrite),
             Self::SmartRead { .. } => Some(PrivilegedOp::SmartRead),
-            Self::LaunchdList | Self::LaunchdAction { .. } => Some(PrivilegedOp::LaunchdSystem),
+            Self::LaunchdList | Self::LaunchdAction { .. } | Self::ServiceAction { .. } => {
+                Some(PrivilegedOp::LaunchdSystem)
+            }
             Self::EndpointSecurity { .. } => Some(PrivilegedOp::EndpointSecurity),
             Self::PacketCapture { .. } => Some(PrivilegedOp::PacketCapture),
             Self::SmcEnumerate { .. } => Some(PrivilegedOp::SmcRead),
@@ -305,12 +333,26 @@ impl RequestOp {
             Self::NvmeLogPages { .. } => 31,
             Self::LaunchdList => 40,
             Self::LaunchdAction { .. } => 41,
+            Self::ServiceAction { .. } => 45,
             Self::LaunchdProperties { .. } => 42,
             Self::LaunchdInstallPlist { .. } => 43,
             Self::LaunchdRemovePlist { .. } => 44,
             Self::EndpointSecurity { .. } => 50,
             Self::PacketCapture { .. } => 60,
             Self::Unknown { op_id, .. } => *op_id,
+        }
+    }
+
+    /// Per-operation client budget. Periodic callers must not inherit a 30 s
+    /// default for cheap one-shot reads.
+    pub fn default_timeout_ms(&self) -> u32 {
+        match self {
+            Self::Hello { .. } | Self::Capabilities | Self::CapabilityProbe => CAPABILITY_TIMEOUT_MS,
+            Self::TaskPort { .. } | Self::TaskThreads { .. } => TASK_TIMEOUT_MS,
+            Self::SmartRead { .. } | Self::NvmeLogPages { .. } => SMART_TIMEOUT_MS,
+            Self::ServiceAction { .. } | Self::LaunchdAction { .. } => SERVICE_ACTION_TIMEOUT_MS,
+            Self::SmcRead { .. } | Self::SmcWrite { .. } | Self::SmcEnumerate { .. } => TASK_TIMEOUT_MS,
+            _ => DEFAULT_TIMEOUT_MS,
         }
     }
 
@@ -353,6 +395,9 @@ impl RequestOp {
             Self::LaunchdRemovePlist { label } if label.is_empty() || label.len() > 512 => {
                 Err((ErrorCode::InvalidArgument, "invalid launchd label".to_string()))
             }
+            Self::ServiceAction { name, .. } if name.is_empty() || name.len() > 512 => {
+                Err((ErrorCode::InvalidArgument, "invalid service name".to_string()))
+            }
             Self::Unknown { op_id, payload } => Err((
                 ErrorCode::UnknownOp,
                 format!(
@@ -374,6 +419,7 @@ pub enum ErrorCode {
     UnknownOp,
     Unauthorized,
     DeadlineExceeded,
+    Timeout,
     InvalidArgument,
     Denied,
     Unsupported,
@@ -407,6 +453,7 @@ pub enum ResponseOp {
     Smart(SmartInfo),
     LaunchdJobs(Vec<LaunchdJob>),
     LaunchdAction { action: LaunchdAction, label: String, status: i32 },
+    ServiceActionDone { action: ServiceAction, name: String, scope: ServiceScope, status: i32 },
     Endpoint(EndpointStatus),
     Packets { records: Vec<PacketRecord>, truncated: bool },
     Error { code: ErrorCode, message: String },
@@ -557,6 +604,7 @@ pub enum IpcError {
     HelperNotApproved(String),
     PermissionDenied(String),
     Timeout { operation: String, ms: u32 },
+    Busy(String),
 }
 
 impl std::fmt::Display for IpcError {
@@ -574,6 +622,7 @@ impl std::fmt::Display for IpcError {
             Self::Timeout { operation, ms } => {
                 write!(f, "{operation} timed out after {ms} ms")
             }
+            Self::Busy(reason) => write!(f, "helper request queue full: {reason}"),
         }
     }
 }
@@ -851,6 +900,22 @@ pub fn serve_connection<S: Read + Write>(
             .checked_add(Duration::from_millis(envelope.request.deadline_ms as u64))
             .unwrap_or_else(Instant::now);
         let op = service.handle_request(envelope.request, deadline);
+        let op = if Instant::now() > deadline
+            && !matches!(
+                op,
+                ResponseOp::Error {
+                    code: ErrorCode::Timeout | ErrorCode::DeadlineExceeded,
+                    ..
+                }
+            )
+        {
+            ResponseOp::Error {
+                code: ErrorCode::Timeout,
+                message: "operation exceeded its deadline".to_string(),
+            }
+        } else {
+            op
+        };
         let response = Response {
             request_id,
             op,
@@ -861,6 +926,13 @@ pub fn serve_connection<S: Read + Write>(
 }
 
 // ── Client ──────────────────────────────────────────────────────────────────
+
+/// A framed transport that can apply a per-request read/write deadline.
+/// The worker sets this before each request; transports that cannot enforce
+/// timeouts still need to accept the call.
+pub trait RpcTransport: Read + Write + Send + 'static {
+    fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+}
 
 pub trait HelperClient {
     fn capabilities(&mut self) -> IpcResult<HelperCapabilities>;
@@ -873,7 +945,7 @@ pub struct FramedClient<S: Read + Write> {
     stream_frames: Vec<WireFrame>,
 }
 
-impl<S: Read + Write> FramedClient<S> {
+impl<S: RpcTransport> FramedClient<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream,
@@ -901,7 +973,25 @@ impl<S: Read + Write> FramedClient<S> {
         op: RequestOp,
         timeout_ms: u32,
     ) -> IpcResult<ResponseOp> {
+        let deadline = if timeout_ms == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(timeout_ms as u64)
+        };
+        self.send_with_deadline(op, deadline)
+    }
+
+    pub fn send_with_deadline(
+        &mut self,
+        op: RequestOp,
+        deadline: Duration,
+    ) -> IpcResult<ResponseOp> {
+        if !deadline.is_zero() {
+            self.stream.set_timeouts(Some(deadline))?;
+        }
+        let timeout_ms = deadline.as_millis().min(30_000) as u32;
         let request_id = self.next_request_id;
+        let op_id_for_timeout = op.op_id();
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let envelope = Envelope {
             protocol: PROTOCOL_VERSION,
@@ -915,7 +1005,16 @@ impl<S: Read + Write> FramedClient<S> {
         self.stream.write_all(&frame)?;
         self.stream.flush()?;
         loop {
-            let frame = read_frame(&mut self.stream, MAX_FRAME_BYTES)?;
+            let frame = match read_frame(&mut self.stream, MAX_FRAME_BYTES) {
+                Ok(frame) => frame,
+                Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::TimedOut => {
+                    return Err(IpcError::Timeout {
+                        operation: format!("helper op #{}", op_id_for_timeout),
+                        ms: timeout_ms,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             match frame.kind {
                 FRAME_RESPONSE => {
                     let response: Response = postcard::from_bytes(&frame.payload)
@@ -941,9 +1040,9 @@ impl<S: Read + Write> FramedClient<S> {
     }
 }
 
-impl<S: Read + Write> HelperClient for FramedClient<S> {
+impl<S: RpcTransport> HelperClient for FramedClient<S> {
     fn capabilities(&mut self) -> IpcResult<HelperCapabilities> {
-        match self.send(RequestOp::Capabilities, DEFAULT_TIMEOUT_MS)? {
+        match self.send(RequestOp::Capabilities, CAPABILITY_TIMEOUT_MS)? {
             ResponseOp::Capabilities { capabilities } => Ok(capabilities),
             ResponseOp::Error { code, message } => Err(IpcError::Remote { code, message }),
             other => Err(IpcError::Protocol(format!("unexpected capabilities: {other:?}"))),
@@ -951,7 +1050,201 @@ impl<S: Read + Write> HelperClient for FramedClient<S> {
     }
 
     fn call(&mut self, op: RequestOp) -> IpcResult<ResponseOp> {
-        self.send(op, DEFAULT_TIMEOUT_MS)
+        let timeout = op.default_timeout_ms();
+        self.send(op, timeout)
+    }
+}
+
+// ── Persistent helper worker ────────────────────────────────────────────────
+
+/// A bounded worker that owns one helper connection. Callers enqueue a request
+/// and wait only for their own deadline; they never block a sampler or UI on
+/// connect, write, or read.
+pub struct HelperWorker<C: RpcTransport> {
+    tx: std::sync::mpsc::SyncSender<WorkerJob>,
+    capabilities: Arc<Mutex<Option<HelperCapabilities>>>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    capacity: usize,
+    _transport: std::marker::PhantomData<fn() -> C>,
+}
+
+struct WorkerJob {
+    op: RequestOp,
+    deadline: Instant,
+    reply: std::sync::mpsc::SyncSender<IpcResult<ResponseOp>>,
+}
+
+pub type WorkerConnector<C> = Box<
+    dyn FnMut() -> IpcResult<(FramedClient<C>, HelperCapabilities)> + Send + 'static,
+>;
+
+impl<C: RpcTransport> HelperWorker<C> {
+    pub fn new(queue_capacity: usize, connector: WorkerConnector<C>) -> Self {
+        let capacity = queue_capacity.max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerJob>(capacity);
+        let capabilities = Arc::new(Mutex::new(None::<HelperCapabilities>));
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_caps = capabilities.clone();
+        let worker_pending = pending.clone();
+        std::thread::Builder::new()
+            .name("uninformer-helper-client".into())
+            .spawn(move || worker_loop(rx, connector, worker_caps, worker_pending))
+            .expect("spawn helper client worker");
+        Self {
+            tx,
+            capabilities,
+            pending,
+            capacity,
+            _transport: std::marker::PhantomData,
+        }
+    }
+
+    pub fn call(&self, op: RequestOp, timeout_ms: u32) -> IpcResult<ResponseOp> {
+        self.call_with_deadline(op, Duration::from_millis(timeout_ms.max(1) as u64))
+    }
+
+    /// Use the operation's bounded default budget (Task/SMART/service aware).
+    pub fn call_default(&self, op: RequestOp) -> IpcResult<ResponseOp> {
+        let timeout = op.default_timeout_ms();
+        self.call(op, timeout)
+    }
+
+    pub fn call_with_deadline(&self, op: RequestOp, budget: Duration) -> IpcResult<ResponseOp> {
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(Instant::now);
+        let op_id = op.op_id();
+        let pending = self
+            .pending
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if pending >= self.capacity {
+            self.pending
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(IpcError::Busy("too many in-flight helper requests".to_string()));
+        }
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        let job = WorkerJob { op, deadline, reply };
+        match self.tx.try_send(job) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(IpcError::Busy("request queue is full".to_string()));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(IpcError::HelperUnavailable(
+                    "helper client worker stopped".to_string(),
+                ));
+            }
+        }
+        match response.recv_timeout(budget) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(IpcError::Timeout {
+                operation: format!("helper request #{op_id}"),
+                ms: budget.as_millis().clamp(1, u32::MAX as u128) as u32,
+            }),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(IpcError::HelperUnavailable(
+                "helper client worker dropped the request".to_string(),
+            )),
+        }
+    }
+
+    /// Last capabilities fetched by the worker. Never performs I/O.
+    pub fn capabilities(&self) -> Option<HelperCapabilities> {
+        self.capabilities.lock().unwrap().clone()
+    }
+
+    /// Ask the persistent connection for fresh capabilities.
+    pub fn refresh_capabilities(
+        &self,
+        timeout_ms: u32,
+    ) -> IpcResult<HelperCapabilities> {
+        match self.call(RequestOp::Capabilities, timeout_ms)? {
+            ResponseOp::Capabilities { capabilities }
+            | ResponseOp::CapabilityProbe { capabilities }
+            | ResponseOp::Hello { capabilities } => Ok(capabilities),
+            ResponseOp::Error { code, message } => Err(IpcError::Remote { code, message }),
+            other => Err(IpcError::Protocol(format!(
+                "unexpected capabilities response: {other:?}"
+            ))),
+        }
+    }
+}
+
+fn worker_loop<C: RpcTransport>(
+    rx: std::sync::mpsc::Receiver<WorkerJob>,
+    mut connector: WorkerConnector<C>,
+    capabilities: Arc<Mutex<Option<HelperCapabilities>>>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let mut client: Option<FramedClient<C>> = None;
+    let mut backoff = Duration::from_millis(100);
+    let mut retry_at: Option<Instant> = None;
+    while let Ok(job) = rx.recv() {
+        if Instant::now() >= job.deadline {
+            let _ = job.reply.send(Err(IpcError::Timeout {
+                operation: format!("helper request #{}", job.op.op_id()),
+                ms: 0,
+            }));
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            continue;
+        }
+        if let Some(at) = retry_at {
+            let now = Instant::now();
+            if now < at {
+                std::thread::sleep(at - now);
+            }
+        }
+        if client.is_none() {
+            match connector() {
+                Ok((connected, caps)) => {
+                    *capabilities.lock().unwrap() = Some(caps);
+                    client = Some(connected);
+                    backoff = Duration::from_millis(100);
+                    retry_at = None;
+                }
+                Err(error) => {
+                    let _ = job.reply.send(Err(error));
+                    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    retry_at = Some(Instant::now() + backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                    continue;
+                }
+            }
+        }
+        let remaining = job.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = job.reply.send(Err(IpcError::Timeout {
+                operation: format!("helper request #{}", job.op.op_id()),
+                ms: 0,
+            }));
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            continue;
+        }
+        let op_id = job.op.op_id();
+        let result = client
+            .as_mut()
+            .expect("worker client initialized")
+            .send_with_deadline(job.op, remaining);
+        if let Ok(ResponseOp::Capabilities { capabilities: caps })
+        | Ok(ResponseOp::CapabilityProbe { capabilities: caps })
+        | Ok(ResponseOp::Hello { capabilities: caps }) = &result
+        {
+            *capabilities.lock().unwrap() = Some(caps.clone());
+        }
+        let reconnect = result.is_err();
+        let _ = job.reply.send(result);
+        pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if reconnect {
+            client = None;
+            retry_at = Some(Instant::now() + backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+            eprintln!("uninformer-helper: connection lost on op {op_id}; retrying in {backoff:?}");
+        } else {
+            backoff = Duration::from_millis(100);
+        }
     }
 }
 
@@ -962,6 +1255,7 @@ pub struct MemoryEndpoint {
     incoming: Arc<Mutex<VecDeque<u8>>>,
     outgoing: Arc<Mutex<VecDeque<u8>>>,
     closed: Arc<(Mutex<bool>, Condvar)>,
+    read_timeout: Arc<Mutex<Option<Duration>>>,
 }
 
 impl Drop for MemoryEndpoint {
@@ -991,7 +1285,16 @@ impl Read for MemoryEndpoint {
             }
             let mut closed = lock.lock().unwrap();
             while !*closed && self.incoming.lock().unwrap().is_empty() {
-                closed = cvar.wait(closed).unwrap();
+                let timeout = *self.read_timeout.lock().unwrap();
+                if let Some(timeout) = timeout {
+                    let (next, result) = cvar.wait_timeout(closed, timeout).unwrap();
+                    closed = next;
+                    if result.timed_out() && self.incoming.lock().unwrap().is_empty() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "memory read timed out"));
+                    }
+                } else {
+                    closed = cvar.wait(closed).unwrap();
+                }
             }
         }
     }
@@ -1010,6 +1313,13 @@ impl Write for MemoryEndpoint {
     }
 }
 
+impl RpcTransport for MemoryEndpoint {
+    fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        *self.read_timeout.lock().unwrap() = timeout;
+        Ok(())
+    }
+}
+
 /// Two endpoints connected to each other. EOF is not synthesized; tests end
 /// by dropping the client.
 pub fn memory_pair() -> (MemoryEndpoint, MemoryEndpoint) {
@@ -1020,11 +1330,13 @@ pub fn memory_pair() -> (MemoryEndpoint, MemoryEndpoint) {
         incoming: b_to_a.clone(),
         outgoing: a_to_b.clone(),
         closed: closed.clone(),
+        read_timeout: Arc::new(Mutex::new(None)),
     };
     let b = MemoryEndpoint {
         incoming: a_to_b,
         outgoing: b_to_a,
         closed,
+        read_timeout: Arc::new(Mutex::new(None)),
     };
     (a, b)
 }
@@ -1035,13 +1347,14 @@ pub fn memory_pair() -> (MemoryEndpoint, MemoryEndpoint) {
 mod tests {
     use super::*;
 
-    struct EchoService {
+    pub(super) struct EchoService {
         caps: HelperCapabilities,
         reject: bool,
+        delay: Duration,
     }
 
     impl EchoService {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 caps: HelperCapabilities {
                     protocol: PROTOCOL_VERSION,
@@ -1067,7 +1380,14 @@ mod tests {
                     notes: Vec::new(),
                 },
                 reject: false,
+                delay: Duration::ZERO,
             }
+        }
+
+        pub(super) fn with_delay(delay: Duration) -> Self {
+            let mut service = Self::new();
+            service.delay = delay;
+            service
         }
     }
 
@@ -1087,6 +1407,9 @@ mod tests {
         }
 
         fn handle(&self, op: RequestOp, _deadline: Instant) -> ResponseOp {
+            if matches!(op, RequestOp::TaskPort { .. }) && !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
             match op {
                 RequestOp::Hello { .. } => ResponseOp::Hello {
                     capabilities: self.caps.clone(),
@@ -1294,6 +1617,18 @@ pub type DefaultTransport = macos_xpc::XpcTransport;
 pub type DefaultTransport = linux_uds::UnixTransport;
 
 pub type DefaultClient = FramedClient<DefaultTransport>;
+pub type DefaultWorker = HelperWorker<DefaultTransport>;
+
+impl HelperWorker<DefaultTransport> {
+    /// Create the process-wide-style persistent worker. The connector is
+    /// called lazily on first use and again after any transport failure.
+    pub fn connect_default(queue_capacity: usize) -> IpcResult<Self> {
+        Ok(Self::new(
+            queue_capacity,
+            Box::new(|| connect_default_with_capabilities()),
+        ))
+    }
+}
 
 /// Connect to the installed helper, complete the Hello handshake and fetch
 /// capabilities. The returned client already completed the use-only handshake.
@@ -1395,5 +1730,113 @@ mod default_client_tests {
             | Err(IpcError::Timeout { .. }) => {}
             Err(other) => panic!("unexpected typed error: {other}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::tests::EchoService;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn worker_with_delay(
+        attempts: Arc<AtomicUsize>,
+        first_fails: bool,
+        delay: Duration,
+    ) -> HelperWorker<MemoryEndpoint> {
+        let service = Arc::new(EchoService::with_delay(delay));
+        HelperWorker::new(
+            1,
+            Box::new(move || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if first_fails && attempt == 0 {
+                    return Err(IpcError::HelperUnavailable("first attempt fails".to_string()));
+                }
+                let (client_stream, mut server_stream) = memory_pair();
+                let server_service = service.clone();
+                std::thread::spawn(move || {
+                    let _ = serve_connection(
+                        server_service.as_ref(),
+                        &mut server_stream,
+                        PeerCredentials::trusted_test(),
+                    );
+                });
+                let mut client = FramedClient::new(client_stream);
+                let caps = client.handshake().unwrap();
+                Ok((client, caps))
+            }),
+        )
+    }
+
+    #[test]
+    fn persistent_worker_returns_busy_instead_of_blocking_callers() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let worker = Arc::new(worker_with_delay(attempts, false, Duration::from_millis(400)));
+        let first = {
+            let worker = worker.clone();
+            std::thread::spawn(move || {
+                worker.call(RequestOp::TaskPort { pid: 1, start_time: 1 }, TASK_TIMEOUT_MS)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        let second = worker.call(RequestOp::TaskPort { pid: 2, start_time: 2 }, TASK_TIMEOUT_MS);
+        assert!(matches!(second, Err(IpcError::Busy(_))));
+        assert!(first.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn persistent_worker_enforces_deadline_and_surfaces_timeout() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let worker = worker_with_delay(attempts, false, Duration::from_millis(500));
+        let started = Instant::now();
+        let result = worker.call(RequestOp::TaskPort { pid: 1, start_time: 1 }, 80);
+        assert!(matches!(result, Err(IpcError::Timeout { .. })));
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn persistent_worker_reconnects_after_connection_failure() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let worker = worker_with_delay(attempts.clone(), true, Duration::ZERO);
+        assert!(worker
+            .call(RequestOp::TaskPort { pid: 1, start_time: 1 }, 500)
+            .is_err());
+        std::thread::sleep(Duration::from_millis(150));
+        let second = worker.call(RequestOp::TaskPort { pid: 2, start_time: 2 }, 1_000);
+        assert!(second.is_ok(), "expected reconnect, got {second:?}");
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert!(worker.capabilities().is_some());
+    }
+
+    #[test]
+    fn persistent_worker_caches_and_refreshes_capabilities() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let worker = worker_with_delay(attempts, false, Duration::ZERO);
+        assert!(worker.capabilities().is_none());
+        let _ = worker.call(RequestOp::TaskPort { pid: 1, start_time: 1 }, 1_000);
+        assert!(worker.capabilities().is_some());
+        let caps = worker.refresh_capabilities(1_000).unwrap();
+        assert_eq!(caps.protocol, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn service_action_is_typed_and_bounded() {
+        let op = RequestOp::ServiceAction {
+            action: ServiceAction::Restart,
+            name: "sshd.service".to_string(),
+            scope: ServiceScope::System,
+        };
+        assert_eq!(op.op_id(), 45);
+        assert_eq!(op.privileged_op(), Some(PrivilegedOp::LaunchdSystem));
+        assert_eq!(op.default_timeout_ms(), SERVICE_ACTION_TIMEOUT_MS);
+        assert!(op.validate().is_ok());
+        let err = RequestOp::ServiceAction {
+            action: ServiceAction::Start,
+            name: String::new(),
+            scope: ServiceScope::User,
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::InvalidArgument);
     }
 }

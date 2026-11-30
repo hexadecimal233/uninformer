@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 
-use crate::{IpcError, IpcResult, MAX_FRAME_BYTES};
+use crate::{IpcError, IpcResult, RpcTransport, MAX_FRAME_BYTES};
 
 type XpcObject = *mut c_void;
 type XpcConnection = *mut c_void;
@@ -46,6 +46,10 @@ unsafe extern "C" {
     fn xpc_copy_description(object: XpcObject) -> *mut c_char;
     fn xpc_release(object: XpcObject);
 }
+
+// SAFETY: libxpc connections and data objects are safe to use from any thread;
+// the worker owns this transport exclusively after construction.
+unsafe impl Send for XpcTransport {}
 
 pub struct XpcTransport {
     connection: XpcConnection,
@@ -119,6 +123,15 @@ impl XpcTransport {
             );
             xpc_connection_send_message(self.connection, dict);
             xpc_release(dict);
+        }
+        Ok(())
+    }
+}
+
+impl RpcTransport for XpcTransport {
+    fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        if let Some(timeout) = timeout {
+            self.timeout = timeout;
         }
         Ok(())
     }

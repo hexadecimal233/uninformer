@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use uninformer_ipc::{
     CapabilityState, ErrorCode, HelperCapabilities, OpCapability, PROTOCOL_VERSION, PrivilegedOp,
-    Request, RequestOp, ResponseOp, SourceState,
+    Request, RequestOp, ResponseOp, ServiceScope, SourceState,
 };
 
 use crate::audit::AuditLog;
@@ -109,9 +109,14 @@ impl uninformer_ipc::Service for Helper {
             ],
         ));
 
-        ops.push(OpCapability::from_sources_primary(
+        let systemd_system = crate::ops::systemd::probe(ServiceScope::System);
+        let systemd_user = crate::ops::systemd::probe(ServiceScope::User);
+        ops.push(OpCapability::from_sources(
             PrivilegedOp::LaunchdSystem,
-            vec![source("launchd", Err("launchd is macOS-only".to_string()))],
+            vec![
+                source("systemd system bus", systemd_system),
+                source("systemd session bus", systemd_user),
+            ],
         ));
         ops.push(OpCapability::from_sources_primary(
             PrivilegedOp::EndpointSecurity,
@@ -167,8 +172,14 @@ impl uninformer_ipc::Service for Helper {
         }
     }
 
-    fn handle_request(&self, request: Request, _deadline: Instant) -> ResponseOp {
+    fn handle_request(&self, request: Request, deadline: Instant) -> ResponseOp {
         let request_id = request.request_id;
+        if Instant::now() > deadline {
+            return ResponseOp::Error {
+                code: ErrorCode::Timeout,
+                message: "request deadline exceeded".to_string(),
+            };
+        }
         let result = match request.op {
             RequestOp::Hello { .. } => {
                 return ResponseOp::Hello {
@@ -221,6 +232,16 @@ impl uninformer_ipc::Service for Helper {
                     truncated: false,
                 })
                 .map_err(map_error),
+            RequestOp::ServiceAction { action, name, scope } => {
+                crate::ops::systemd::action(action, &name, scope)
+                    .map(|_| ResponseOp::ServiceActionDone {
+                        action,
+                        name,
+                        scope,
+                        status: 0,
+                    })
+                    .map_err(map_error)
+            }
             RequestOp::LaunchdList
             | RequestOp::LaunchdAction { .. }
             | RequestOp::LaunchdProperties { .. }
@@ -279,6 +300,9 @@ fn map_error(message: String) -> OpError {
         || message.contains("no NVMe")
         || message.contains("no SCSI")
         || message.contains("unsupported")
+        || message.contains("authentication")
+        || message.contains("not authorized")
+        || message.contains("Access denied")
     {
         OpError::unsupported(message)
     } else {

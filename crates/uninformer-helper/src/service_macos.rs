@@ -198,8 +198,14 @@ impl uninformer_ipc::Service for Helper {
         }
     }
 
-    fn handle_request(&self, request: Request, _deadline: Instant) -> ResponseOp {
+    fn handle_request(&self, request: Request, deadline: Instant) -> ResponseOp {
         let request_id = request.request_id;
+        if Instant::now() > deadline {
+            return ResponseOp::Error {
+                code: ErrorCode::Timeout,
+                message: "request deadline exceeded".to_string(),
+            };
+        }
         let result = match request.op {
             RequestOp::Hello { .. } => {
                 return ResponseOp::Hello {
@@ -253,6 +259,16 @@ impl uninformer_ipc::Service for Helper {
             RequestOp::NvmeLogPages { device } => smart::nvme_log_pages(&device)
                 .map(ResponseOp::NvmeLogPages)
                 .map_err(OpError::from_string),
+            RequestOp::ServiceAction { action, name, scope } => {
+                launchd::service_action(action, &name, scope)
+                    .map(|_| ResponseOp::ServiceActionDone {
+                        action,
+                        name,
+                        scope,
+                        status: 0,
+                    })
+                    .map_err(OpError::from_string)
+            }
             RequestOp::LaunchdList => launchd::list_jobs()
                 .map(ResponseOp::LaunchdJobs)
                 .map_err(OpError::from_string),

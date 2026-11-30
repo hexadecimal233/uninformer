@@ -8,6 +8,8 @@ pub mod ioreport;
 pub mod launchd;
 #[cfg(target_os = "macos")]
 pub mod smart;
+#[cfg(target_os = "linux")]
+pub mod systemd;
 #[cfg(target_os = "macos")]
 pub mod smc;
 #[cfg(target_os = "macos")]
@@ -52,6 +54,9 @@ impl OpError {
             || message.contains("root")
             || message.contains("Yama")
             || message.contains("ptrace")
+            || message.contains("user-domain")
+            || message.contains("authentication")
+            || message.contains("not authorized")
         {
             Self::denied(message)
         } else if message.contains("not present")

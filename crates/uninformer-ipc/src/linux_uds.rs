@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::{IpcError, IpcResult};
+use crate::{IpcError, IpcResult, RpcTransport};
 
 pub struct UnixTransport {
     stream: UnixStream,
@@ -46,6 +46,13 @@ impl UnixTransport {
                 "no helper socket path is available".to_string(),
             )),
         }
+    }
+}
+
+impl RpcTransport for UnixTransport {
+    fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)
     }
 }
 
