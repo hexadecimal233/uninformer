@@ -9,7 +9,8 @@ use std::time::Instant;
 use uninformer_model::{
     ArchInfo, CapabilitySet, DiskRecord, DiskSnapshot, EnvVar, FieldState, GpuRecord, GpuSnapshot,
     HandleRecord, HardwareNode, MemoryRegion, ModuleRecord, NetworkFlow, NetworkInterface,
-    NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord, ProcessState,
+    CoreKind, NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord,
+    ProcessState,
     SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot, SignatureInfo, SourceKeyValue,
     SourceState, SourceStatus, SystemSample, ThreadRecord, ACTION_KILL, ACTION_PRIORITY,
     ACTION_RESUME, ACTION_SUSPEND,
@@ -134,6 +135,8 @@ struct PrevProc {
 struct LinuxProcessSource {
     previous: HashMap<ProcessKey, PrevProc>,
     users: HashMap<u32, String>,
+    tty_cache: HashMap<u32, String>,
+    tty_refresh: Instant,
     clock_ticks: u64,
     host_machine: u16,
     host_machine_name: String,
@@ -153,6 +156,8 @@ impl LinuxProcessSource {
         Self {
             previous: HashMap::new(),
             users: HashMap::new(),
+            tty_cache: HashMap::new(),
+            tty_refresh: Instant::now() - std::time::Duration::from_secs(60),
             clock_ticks,
             host_machine,
             host_machine_name,
@@ -167,6 +172,21 @@ impl LinuxProcessSource {
         let name = user_name(uid).unwrap_or_else(|| format!("uid {uid}"));
         self.users.insert(uid, name.clone());
         name
+    }
+
+    fn tty(&mut self, tty_nr: i32) -> FieldState<String> {
+        if tty_nr <= 0 {
+            return FieldState::Unavailable("No controlling terminal".to_string());
+        }
+        if self.tty_refresh.elapsed() >= std::time::Duration::from_secs(30) {
+            self.tty_refresh = Instant::now();
+            self.tty_cache = scan_dev_ttys();
+        }
+        let dev = tty_nr as u32;
+        match self.tty_cache.get(&dev) {
+            Some(name) => FieldState::Value(name.clone()),
+            None => FieldState::Value(format!("dev {}", dev_t_label(dev))),
+        }
     }
 
     fn snapshot(&mut self, now: Instant) -> Vec<ProcessRecord> {
@@ -246,11 +266,14 @@ impl LinuxProcessSource {
             } else {
                 FieldState::Value(parse_cmdline(&cmdline_bytes))
             };
+            let cgroup = read_cgroup_unit(&base);
+            let container = read_container(&base);
+            let private_bytes = read_private_bytes(&base);
             let cwd = match std::fs::read_link(base.join("cwd")) {
                 Ok(path) => FieldState::Value(path.to_string_lossy().into_owned()),
                 Err(_) => FieldState::Unavailable(cwd_reason(pid)),
             };
-            let unit = read_cgroup_unit(&base);
+            let unit = cgroup.clone();
             let handles = count_fds(&base).map_or_else(
                 || FieldState::Unavailable("File descriptor directory is not readable".to_string()),
                 FieldState::Value,
@@ -267,6 +290,9 @@ impl LinuxProcessSource {
                 key,
                 ppid: stat.ppid,
                 ppid_valid: false,
+                pgid: stat.pgrp,
+                session: stat.session,
+                tty: self.tty(stat.tty_nr),
                 name: stat.name,
                 exe,
                 cmdline,
@@ -276,10 +302,33 @@ impl LinuxProcessSource {
                 systemd_unit: unit,
                 user: self.user(status.uid),
                 uid: status.uid,
+                gid: status.gid,
                 state: linux_state(stat.state),
                 cpu_percent,
                 cpu_time_ns: ticks_to_ns(cpu_ticks, self.clock_ticks),
+                user_time_ns: ticks_to_ns(stat.utime, self.clock_ticks),
+                system_time_ns: ticks_to_ns(stat.stime, self.clock_ticks),
                 memory_bytes: memory,
+                virtual_bytes: FieldState::Value(stat.vsize),
+                private_bytes,
+                compressed_bytes: FieldState::Unavailable(
+                    "Linux does not expose per-process compressed memory".to_string(),
+                ),
+                swap_bytes: FieldState::Value(status.vm_swap),
+                faults: FieldState::Value(stat.minflt.saturating_add(stat.majflt)),
+                pageins: FieldState::Unavailable(
+                    "Per-process page-in counters are not exposed by procfs".to_string(),
+                ),
+                wakeups: FieldState::Unavailable(
+                    "Per-process wakeup counts are not exposed by procfs".to_string(),
+                ),
+                priority: FieldState::Value(stat.priority),
+                nice: FieldState::Value(stat.nice),
+                qos: FieldState::Unavailable(
+                    "Linux has no macOS-style QoS classes; use priority and nice".to_string(),
+                ),
+                cgroup,
+                container,
                 threads: stat.threads,
                 disk_read_bps: read_bps,
                 disk_write_bps: write_bps,
@@ -290,6 +339,9 @@ impl LinuxProcessSource {
                 ),
                 net_tx_bps: FieldState::Unavailable(
                     "Per-process network bytes need eBPF or the privileged helper".to_string(),
+                ),
+                connections: FieldState::Unavailable(
+                    "Per-process connection counts require sock_diag inode mapping".to_string(),
                 ),
                 handles,
                 ports: FieldState::Unavailable(
@@ -325,6 +377,9 @@ fn inaccessible_row(pid: i32, err: &std::io::Error) -> ProcessRecord {
         key: ProcessKey { pid: pid as u32, start: 0 },
         ppid: 0,
         ppid_valid: false,
+        pgid: 0,
+        session: 0,
+        tty: FieldState::Unavailable(reason.clone()),
         name: format!("pid {pid}"),
         exe: FieldState::Unavailable(reason.clone()),
         cmdline: FieldState::Unavailable(reason.clone()),
@@ -334,10 +389,25 @@ fn inaccessible_row(pid: i32, err: &std::io::Error) -> ProcessRecord {
         systemd_unit: FieldState::Unavailable(reason.clone()),
         user: "unknown".to_string(),
         uid: 0,
+        gid: 0,
         state: ProcessState::Unknown,
         cpu_percent: 0.0,
         cpu_time_ns: 0,
+        user_time_ns: 0,
+        system_time_ns: 0,
         memory_bytes: 0,
+        virtual_bytes: FieldState::Unavailable(reason.clone()),
+        private_bytes: FieldState::Unavailable(reason.clone()),
+        compressed_bytes: FieldState::Unavailable(reason.clone()),
+        swap_bytes: FieldState::Unavailable(reason.clone()),
+        faults: FieldState::Unavailable(reason.clone()),
+        pageins: FieldState::Unavailable(reason.clone()),
+        wakeups: FieldState::Unavailable(reason.clone()),
+        priority: FieldState::Unavailable(reason.clone()),
+        nice: FieldState::Unavailable(reason.clone()),
+        qos: FieldState::Unavailable(reason.clone()),
+        cgroup: FieldState::Unavailable(reason.clone()),
+        container: FieldState::Unavailable(reason.clone()),
         threads: 0,
         disk_read_bps: 0.0,
         disk_write_bps: 0.0,
@@ -345,6 +415,7 @@ fn inaccessible_row(pid: i32, err: &std::io::Error) -> ProcessRecord {
         io_write_bytes: 0,
         net_rx_bps: FieldState::Unavailable(reason.clone()),
         net_tx_bps: FieldState::Unavailable(reason.clone()),
+        connections: FieldState::Unavailable(reason.clone()),
         handles: FieldState::Unavailable(reason.clone()),
         ports: FieldState::Unavailable(reason.clone()),
         energy_nj: FieldState::Unavailable(reason.clone()),
@@ -422,6 +493,201 @@ fn read_pss_or_rss(base: &Path, rss: u64) -> u64 {
                 .map(|pages| pages.saturating_mul(page_size()))
         })
         .unwrap_or(0)
+}
+
+fn read_private_bytes(base: &Path) -> FieldState<u64> {
+    let Ok(text) = std::fs::read_to_string(base.join("smaps_rollup")) else {
+        return FieldState::Unavailable(
+            "smaps_rollup is not readable (hidepid or kernel without it)".to_string(),
+        );
+    };
+    let mut total = 0u64;
+    for line in text.lines() {
+        if line.starts_with("Private_Clean:")
+            || line.starts_with("Private_Dirty:")
+            || line.starts_with("Private_Hugetlb:")
+        {
+            if let Some(kb) = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                total = total.saturating_add(kb.saturating_mul(1024));
+            }
+        }
+    }
+    if total > 0 {
+        FieldState::Value(total)
+    } else {
+        FieldState::Unavailable("Private memory is not reported by smaps_rollup".to_string())
+    }
+}
+
+fn read_container(base: &Path) -> FieldState<String> {
+    let Ok(text) = std::fs::read_to_string(base.join("cgroup")) else {
+        return FieldState::Unavailable("cgroup membership is not readable".to_string());
+    };
+    for line in text.lines() {
+        let Some(path) = line.split(':').nth(2) else {
+            continue;
+        };
+        if !(path.contains("docker") || path.contains("kubepods") || path.contains("containerd")
+            || path.contains("lxc") || path.contains("podman"))
+        {
+            continue;
+        }
+        let id = path
+            .split('/')
+            .rev()
+            .find(|segment| {
+                let segment = segment.trim_start_matches("docker-").trim_end_matches(".scope");
+                segment.len() >= 12 && segment.chars().all(|c| c.is_ascii_hexdigit())
+            })
+            .map(|segment| {
+                segment
+                    .trim_start_matches("docker-")
+                    .trim_end_matches(".scope")
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|| path.to_string());
+        return FieldState::Value(id);
+    }
+    FieldState::Unavailable("Process is not inside a container cgroup".to_string())
+}
+
+fn scan_dev_ttys() -> HashMap<u32, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut map = HashMap::new();
+    let mut directories = vec![PathBuf::from("/dev")];
+    if let Ok(entries) = std::fs::read_dir("/dev/pts") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(metadata) = entry.metadata() {
+                let rdev = metadata.rdev();
+                if rdev != 0 && rdev <= u32::MAX as u64 {
+                    map.insert(rdev as u32, format!("pts/{name}"));
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("tty") || name.starts_with("pts")) {
+                continue;
+            }
+            if let Ok(metadata) = entry.metadata() {
+                let rdev = metadata.rdev();
+                if rdev != 0 && rdev <= u32::MAX as u64 {
+                    map.entry(rdev as u32).or_insert(name);
+                }
+            }
+        }
+    }
+    directories.clear();
+    map
+}
+
+fn dev_t_label(dev: u32) -> String {
+    let major = (dev >> 8) & 0xfff;
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    format!("{major}:{minor}")
+}
+
+/// Resolve CPU performance classes from the kernel's hybrid topology.
+///
+/// Prefers the x86 hybrid masks (`/sys/devices/cpu_core/cpus` and
+/// `/sys/devices/cpu_atom/cpus`). Otherwise uses per-CPU `cpu_capacity`
+/// (Arm big.LITTLE / capacity-aware scheduling), where the maximum capacity
+/// group is Performance and lower capacities are Efficiency. When neither is
+/// available every core stays Unknown; nothing is guessed.
+fn read_core_kinds(count: usize) -> (Vec<CoreKind>, bool) {
+    if count == 0 {
+        return (Vec::new(), false);
+    }
+    let mut kinds = vec![CoreKind::Unknown; count];
+    let mut resolved = false;
+    let mut apply_mask = |path: &str, kind: CoreKind, kinds: &mut [CoreKind], resolved: &mut bool| {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for index in parse_cpu_mask(text.trim()) {
+            if let Some(slot) = kinds.get_mut(index) {
+                *slot = kind;
+                *resolved = true;
+            }
+        }
+        let _ = resolved;
+    };
+    apply_mask(
+        "/sys/devices/cpu_core/cpus",
+        CoreKind::Performance,
+        &mut kinds,
+        &mut resolved,
+    );
+    apply_mask(
+        "/sys/devices/cpu_atom/cpus",
+        CoreKind::Efficiency,
+        &mut kinds,
+        &mut resolved,
+    );
+    if resolved {
+        return (kinds, true);
+    }
+    let mut capacities = Vec::with_capacity(count);
+    for index in 0..count {
+        let capacity = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{index}/cpu_capacity"
+        ))
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok());
+        capacities.push(capacity);
+    }
+    let known: Vec<u64> = capacities.iter().filter_map(|value| *value).collect();
+    let Some(max) = known.iter().copied().max() else {
+        return (kinds, false);
+    };
+    let min = known.iter().copied().min().unwrap_or(max);
+    if max == min {
+        return (kinds, false);
+    }
+    for (index, capacity) in capacities.iter().enumerate() {
+        if let Some(capacity) = capacity {
+            kinds[index] = if *capacity == max {
+                CoreKind::Performance
+            } else {
+                CoreKind::Efficiency
+            };
+            resolved = true;
+        }
+    }
+    (kinds, resolved)
+}
+
+/// Parse the kernel cpulist format: `0-3,8,10-11`.
+fn parse_cpu_mask(text: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('-') {
+            Some((start, end)) => {
+                if let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) {
+                    cpus.extend(start..=end);
+                }
+            }
+            None => {
+                if let Ok(index) = part.parse::<usize>() {
+                    cpus.push(index);
+                }
+            }
+        }
+    }
+    cpus
 }
 
 fn page_size() -> u64 {
@@ -607,7 +873,8 @@ impl LinuxSystemSource {
 impl SystemSource for LinuxSystemSource {
     fn sample(&mut self) -> SystemSample {
         let now = Instant::now();
-        let (cpu_percent, per_core, brand) = read_cpu(&mut self.previous_cores);
+        let (cpu_percent, cpu_user_percent, cpu_system_percent, per_core, brand) =
+            read_cpu(&mut self.previous_cores);
         let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         let (load1, load5, load15) =
             parse_loadavg(&std::fs::read_to_string("/proc/loadavg").unwrap_or_default());
@@ -621,9 +888,14 @@ impl SystemSource for LinuxSystemSource {
         let (net_rx_bps, net_tx_bps) = rate_pair(&mut self.previous_net, net_rx, net_tx, now);
         let (gpu_name, gpu_percent, gpu_mem_used, gpu_mem_total) = read_gpu_primary();
         let battery = read_battery();
+        let (core_kinds, core_kinds_resolved) = read_core_kinds(per_core.len());
         SystemSample {
             cpu_percent,
+            cpu_user_percent,
+            cpu_system_percent,
             per_core,
+            core_kinds,
+            core_kinds_resolved,
             cpu_brand: brand,
             mem_total: mem.total,
             mem_used: mem.total.saturating_sub(mem.available),
@@ -692,10 +964,13 @@ fn rate_pair(
     output
 }
 
-fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, Vec<f32>, String) {
+fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, f32, f32, Vec<f32>, String) {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let mut per_core = Vec::new();
     let mut current = Vec::new();
+    let mut total_user = 0u64;
+    let mut total_system = 0u64;
+    let mut total_ticks = 0u64;
     for line in text
         .lines()
         .filter(|line| line.starts_with("cpu") && !line.starts_with("cpu "))
@@ -719,6 +994,13 @@ fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, Vec<f32>, String) {
                 ticks[3].saturating_sub(old[3]),
             ];
             let total: u64 = deltas.iter().sum();
+            total_user = total_user.saturating_add(deltas[0]);
+            // Linux nice ticks are equivalent to macOS's nice bucket and are
+            // reported as part of system time.
+            total_system = total_system
+                .saturating_add(deltas[1])
+                .saturating_add(deltas[2]);
+            total_ticks = total_ticks.saturating_add(total);
             if total > 0 {
                 ((total - deltas[3]) as f64 / total as f64 * 100.0) as f32
             } else {
@@ -736,6 +1018,14 @@ fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, Vec<f32>, String) {
     } else {
         per_core.iter().sum::<f32>() / per_core.len() as f32
     };
+    let (user_percent, system_percent) = if total_ticks > 0 {
+        (
+            (total_user as f64 / total_ticks as f64 * 100.0) as f32,
+            (total_system as f64 / total_ticks as f64 * 100.0) as f32,
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let brand = std::fs::read_to_string("/proc/cpuinfo")
         .ok()
         .and_then(|text| {
@@ -745,7 +1035,13 @@ fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, Vec<f32>, String) {
                 .map(|value| value.trim().to_string())
         })
         .unwrap_or_default();
-    (average, per_core, brand)
+    (
+        average,
+        user_percent,
+        system_percent,
+        per_core,
+        brand,
+    )
 }
 
 // ── GPU / battery ──────────────────────────────────────────────────────────
@@ -2188,6 +2484,7 @@ fn collect_details(key: ProcessKey) -> ProcessDetails {
         .unwrap_or_else(|err| FieldState::Unavailable(format!("cwd unavailable: {err}")));
     let security = SignatureInfo {
         signed: false,
+        cdhash: None,
         identifier: Some(format!(
             "uid={} gid={} CapEff={:?} Seccomp={:?} SELinux={:?}",
             status.uid, status.gid, status.cap_eff, status.seccomp, status.selinux_label

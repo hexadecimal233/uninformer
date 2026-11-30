@@ -13,23 +13,18 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef, kCFAllocatorDefault};
-use core_foundation_sys::dictionary::{
-    CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef, CFMutableDictionaryRef,
+use objc2_core_foundation::{
+    CFBoolean, CFBundle, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL,
 };
-use core_foundation_sys::number::{
-    CFBooleanGetTypeID, CFBooleanGetValue, CFBooleanRef, CFNumberGetTypeID, CFNumberGetValue,
-    CFNumberRef, kCFNumberSInt64Type,
+use objc2_io_kit::{
+    IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceGetMatchingService,
+    IOServiceGetMatchingServices, IOServiceMatching,
 };
-use core_foundation_sys::string::{
-    CFStringCreateWithCString, CFStringGetCString, CFStringRef, kCFStringEncodingUTF8,
-};
-use core_foundation_sys::url::{CFURLCreateFromFileSystemRepresentation, CFURLRef};
 use uninformer_model::{
     ArchInfo, CapabilitySet, DiskRecord, DiskSnapshot, EnvVar, FieldState, GpuRecord, GpuSnapshot,
     HandleRecord, HardwareNode, MemoryRegion, ModuleRecord, NetworkFlow, NetworkInterface,
-    NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord, ProcessState,
-    SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot, SignatureInfo,
+    CoreKind, NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord,
+    ProcessState, SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot, SignatureInfo,
     SourceKeyValue, SourceState, SourceStatus, SystemSample, ThreadRecord, ACTION_KILL,
     ACTION_PRIORITY, ACTION_QOS, ACTION_RESUME, ACTION_SUSPEND,
 };
@@ -450,48 +445,21 @@ unsafe extern "C" {
     fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
 }
 
-#[link(name = "IOKit", kind = "framework")]
-unsafe extern "C" {
-    fn IOServiceMatching(name: *const libc::c_char) -> CFMutableDictionaryRef;
-    fn IOServiceGetMatchingServices(
-        port: u32,
-        matching: CFMutableDictionaryRef,
-        existing: *mut u32,
-    ) -> i32;
-    fn IOServiceGetMatchingService(port: u32, matching: CFMutableDictionaryRef) -> u32;
-    fn IOIteratorNext(iterator: u32) -> u32;
-    fn IOObjectRelease(object: u32) -> i32;
-    fn IORegistryEntryCreateCFProperty(
-        entry: u32,
-        key: CFStringRef,
-        allocator: *const libc::c_void,
-        options: u32,
-    ) -> CFTypeRef;
-}
-
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     fn SecStaticCodeCreateWithPath(
-        path: CFURLRef,
+        path: &CFURL,
         flags: u32,
-        code: *mut *const libc::c_void,
+        code: *mut *mut CFType,
     ) -> i32;
     fn SecCodeCopySigningInformation(
-        code: *const libc::c_void,
+        code: *const CFType,
         flags: u32,
-        information: *mut CFDictionaryRef,
+        information: *mut *mut CFDictionary,
     ) -> i32;
-    static kSecCodeInfoIdentifier: CFStringRef;
-    static kSecCodeInfoTeamIdentifier: CFStringRef;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFBundleCreate(
-        allocator: *const libc::c_void,
-        bundle_url: CFURLRef,
-    ) -> *const libc::c_void;
-    fn CFBundleGetIdentifier(bundle: *const libc::c_void) -> CFStringRef;
+    static kSecCodeInfoIdentifier: *const CFString;
+    static kSecCodeInfoTeamIdentifier: *const CFString;
+    static kSecCodeInfoUnique: *const CFString;
 }
 
 type LaunchData = *mut libc::c_void;
@@ -614,6 +582,8 @@ pub struct MacProcessSource {
     launchd_refresh: Instant,
     bundle_cache: HashMap<String, FieldState<String>>,
     cmdline_cache: HashMap<ProcessKey, FieldState<Vec<String>>>,
+    tty_cache: HashMap<u32, String>,
+    tty_refresh: Instant,
 }
 
 impl MacProcessSource {
@@ -642,6 +612,22 @@ impl MacProcessSource {
             launchd_refresh: Instant::now() - std::time::Duration::from_secs(60),
             bundle_cache: HashMap::new(),
             cmdline_cache: HashMap::new(),
+            tty_cache: HashMap::new(),
+            tty_refresh: Instant::now() - std::time::Duration::from_secs(60),
+        }
+    }
+
+    fn tty(&mut self, dev: u32) -> FieldState<String> {
+        if dev == u32::MAX {
+            return FieldState::Unavailable("No controlling terminal".to_string());
+        }
+        if self.tty_refresh.elapsed() >= std::time::Duration::from_secs(30) {
+            self.tty_refresh = Instant::now();
+            self.tty_cache = scan_dev_ttys();
+        }
+        match self.tty_cache.get(&dev) {
+            Some(name) => FieldState::Value(name.clone()),
+            None => FieldState::Value(format!("dev {:#x}", dev)),
         }
     }
 
@@ -862,6 +848,9 @@ impl ProcessSource for MacProcessSource {
                 key,
                 ppid: bsd.pbi_ppid,
                 ppid_valid: false,
+                pgid: bsd.pbi_pgid,
+                session: unsafe { libc::getsid(pid) }.max(0) as u32,
+                tty: self.tty(bsd.e_tdev),
                 name,
                 exe,
                 cmdline,
@@ -871,10 +860,43 @@ impl ProcessSource for MacProcessSource {
                 systemd_unit: FieldState::Unavailable("systemd is not used on macOS".to_string()),
                 user: self.user_name(bsd.pbi_uid),
                 uid: bsd.pbi_uid,
+                gid: bsd.pbi_gid,
                 state: process_state(bsd.pbi_status),
                 cpu_percent,
                 cpu_time_ns: cpu_ns,
+                user_time_ns: rusage.map(|r| r.values[0]).unwrap_or(0),
+                system_time_ns: rusage.map(|r| r.values[1]).unwrap_or(0),
                 memory_bytes,
+                virtual_bytes: task
+                    .map(|t| FieldState::Value(t.pti_virtual_size))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                private_bytes: FieldState::Unavailable(
+                    "macOS does not expose per-process private memory without task_for_pid".into(),
+                ),
+                compressed_bytes: FieldState::Unavailable(
+                    "macOS does not expose per-process compressed memory".into(),
+                ),
+                swap_bytes: FieldState::Unavailable(
+                    "macOS does not expose per-process swap usage".into(),
+                ),
+                faults: task
+                    .map(|t| FieldState::Value(t.pti_faults.max(0) as u64))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                pageins: task
+                    .map(|t| FieldState::Value(t.pti_pageins.max(0) as u64))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                wakeups: rusage
+                    .map(|r| FieldState::Value(r.values[2].saturating_add(r.values[3])))
+                    .unwrap_or_else(|| FieldState::Unavailable("Rusage is not readable".into())),
+                priority: task
+                    .map(|t| FieldState::Value(t.pti_priority))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                nice: FieldState::Value(bsd.pbi_nice),
+                qos: task
+                    .map(|t| FieldState::Value(mac_policy_label(t.pti_policy).to_string()))
+                    .unwrap_or_else(|| FieldState::Unavailable("Task info is not readable".into())),
+                cgroup: FieldState::Unavailable("cgroups are Linux-only".into()),
+                container: FieldState::Unavailable("Containers are not reported on macOS".into()),
                 threads,
                 disk_read_bps,
                 disk_write_bps,
@@ -888,6 +910,7 @@ impl ProcessSource for MacProcessSource {
                     "Per-process network counters are unavailable; use the Network tab for socket flows"
                         .to_string(),
                 ),
+                connections: ports.clone(),
                 handles,
                 ports,
                 energy_nj: rusage
@@ -951,11 +974,14 @@ impl SystemSource for MacSystemSource {
         let gpu = iokit::gpu_stats();
         let battery = iokit::battery_stats();
 
+        let (core_kinds, core_kinds_resolved) = mac_core_kinds(per_core.len());
         SystemSample {
             cpu_percent,
             cpu_user_percent,
             cpu_system_percent,
             per_core,
+            core_kinds,
+            core_kinds_resolved,
             cpu_brand,
             mem_total,
             mem_used,
@@ -1061,6 +1087,65 @@ impl MacSystemSource {
         };
         (average, user_percent, system_percent, cores)
     }
+}
+
+fn scan_dev_ttys() -> HashMap<u32, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut map = HashMap::new();
+    for directory in ["/dev", "/dev/ttys"] {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("tty") && !name.starts_with("pty") && !name.starts_with("cu.")
+            {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let rdev = metadata.rdev();
+            if rdev != 0 && rdev <= u32::MAX as u64 {
+                map.entry(rdev as u32).or_insert_with(|| name.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Resolve logical CPU kinds from `hw.perflevelN`.
+///
+/// Verified on this host (Apple Silicon, macOS 27.3): IOKit
+/// `/device-tree/cpus/cpuN` reports `cluster-type` E,E,E,E,P,P for cpu-id 0..5,
+/// while `hw.perflevel0.name=Performance` (2 logical) and
+/// `hw.perflevel1.name=Efficiency` (4 logical). A single busy thread raised the
+/// load on `host_processor_info` indices 4 and 5, matching the P suffix, so the
+/// `host_processor_info` order is efficiency first, performance second. When
+/// `hw.perflevel*` is absent (Intel), kinds stay Unknown rather than guessed.
+fn mac_core_kinds(core_count: usize) -> (Vec<CoreKind>, bool) {
+    let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0);
+    if levels < 1 || core_count == 0 {
+        return (vec![CoreKind::Unknown; core_count], false);
+    }
+    let performance = sysctl_i32(b"hw.perflevel0.logicalcpu").unwrap_or(0).max(0) as usize;
+    let efficiency = sysctl_i32(b"hw.perflevel1.logicalcpu").unwrap_or(0).max(0) as usize;
+    if performance == 0 && efficiency == 0 {
+        return (vec![CoreKind::Unknown; core_count], false);
+    }
+    let mut kinds = Vec::with_capacity(core_count);
+    for index in 0..core_count {
+        let kind = if index < efficiency {
+            CoreKind::Efficiency
+        } else if index < efficiency + performance {
+            CoreKind::Performance
+        } else {
+            CoreKind::Unknown
+        };
+        kinds.push(kind);
+    }
+    let resolved = kinds.iter().any(|kind| *kind != CoreKind::Unknown);
+    (kinds, resolved)
 }
 
 fn rate_pair(
@@ -1296,31 +1381,13 @@ fn bundle_id_for_path(path: &str) -> FieldState<String> {
         return FieldState::Unavailable("Executable is not inside an application bundle".to_string());
     };
     let bundle_path = &path[..app_index + 4];
-    let bytes = bundle_path.as_bytes();
-    let url = unsafe {
-        CFURLCreateFromFileSystemRepresentation(
-            kCFAllocatorDefault,
-            bytes.as_ptr(),
-            bytes.len() as isize,
-            1,
-        )
-    };
-    if url.is_null() {
+    let Some(url) = CFURL::from_directory_path(bundle_path) else {
         return FieldState::Unavailable("Unable to create a bundle URL".to_string());
-    }
-    let bundle = unsafe { CFBundleCreate(kCFAllocatorDefault, url) };
-    unsafe { CFRelease(url as CFTypeRef) };
-    if bundle.is_null() {
-        return FieldState::Unavailable("Bundle metadata is not readable".to_string());
-    }
-    let identifier = unsafe { CFBundleGetIdentifier(bundle) };
-    let value = if identifier.is_null() {
-        None
-    } else {
-        cf_string_from_ref(identifier as CFTypeRef)
     };
-    unsafe { CFRelease(bundle as CFTypeRef) };
-    match value {
+    let Some(bundle) = CFBundle::new(None, Some(&url)) else {
+        return FieldState::Unavailable("Bundle metadata is not readable".to_string());
+    };
+    match bundle.identifier().map(|identifier| identifier.to_string()) {
         Some(identifier) if !identifier.is_empty() => FieldState::Value(identifier),
         _ => FieldState::Unavailable("Bundle has no CFBundleIdentifier".to_string()),
     }
@@ -1966,6 +2033,18 @@ fn c_array_to_string(bytes: &[u8]) -> Option<String> {
     }
 }
 
+fn mac_policy_label(policy: i32) -> &'static str {
+    // Mach thread scheduling policies (mach/policy.h). Report the observed
+    // policy rather than inventing a QoS class the API does not expose.
+    match policy {
+        1 => "Timeshare",
+        2 => "Round robin",
+        4 => "FIFO",
+        5 => "Preemptible",
+        _ => "Unknown policy",
+    }
+}
+
 fn process_state(status: u32) -> ProcessState {
     match status {
         1 => ProcessState::Idle,
@@ -2221,189 +2300,158 @@ fn signature_for_path(path: &str) -> FieldState<SignatureInfo> {
     if path.is_empty() {
         return FieldState::Unavailable("No executable path".to_string());
     }
-    let bytes = path.as_bytes();
-    let url = unsafe {
-        CFURLCreateFromFileSystemRepresentation(
-            kCFAllocatorDefault,
-            bytes.as_ptr(),
-            bytes.len() as isize,
-            0,
-        )
-    };
-    if url.is_null() {
+    let Some(url) = CFURL::from_file_path(path) else {
         return FieldState::Unavailable("Unable to create a code URL".to_string());
-    }
-    let mut code: *const libc::c_void = ptr::null();
-    let create = unsafe { SecStaticCodeCreateWithPath(url, 0, &mut code) };
-    unsafe { CFRelease(url as CFTypeRef) };
-    if create != 0 || code.is_null() {
+    };
+    let mut code: *mut CFType = ptr::null_mut();
+    let create = unsafe { SecStaticCodeCreateWithPath(&url, 0, &mut code) };
+    if create != 0 {
         return FieldState::Unavailable("Code signature is not readable".to_string());
     }
+    let Some(code) = std::ptr::NonNull::new(code).map(|code| unsafe { CFRetained::from_raw(code) })
+    else {
+        return FieldState::Unavailable("Code signature is not readable".to_string());
+    };
 
-    let mut info: CFDictionaryRef = ptr::null();
-    let info_result = unsafe { SecCodeCopySigningInformation(code, 0, &mut info) };
+    let identifier_key = unsafe { &*kSecCodeInfoIdentifier };
+    let team_key = unsafe { &*kSecCodeInfoTeamIdentifier };
     let mut identifier = None;
     let mut team = None;
-    if info_result == 0 && !info.is_null() {
-        identifier = cf_string_value(info, unsafe { kSecCodeInfoIdentifier });
-        team = cf_string_value(info, unsafe { kSecCodeInfoTeamIdentifier });
-        unsafe { CFRelease(info as CFTypeRef) };
+    let mut cdhash = None;
+    if let Some(info) = signing_information(&code) {
+        identifier = cf_string_value(&info, identifier_key);
+        team = cf_string_value(&info, team_key);
+        cdhash = cdhash_from_info(&info);
     }
-    unsafe { CFRelease(code as CFTypeRef) };
 
     FieldState::Value(SignatureInfo {
         signed: identifier.is_some(),
         identifier,
         team,
+        cdhash,
     })
 }
 
-fn cf_string_value(dictionary: CFDictionaryRef, key: CFStringRef) -> Option<String> {
-    if dictionary.is_null() || key.is_null() {
+fn signing_information(code: &CFType) -> Option<CFRetained<CFDictionary>> {
+    let mut info: *mut CFDictionary = ptr::null_mut();
+    let result = unsafe { SecCodeCopySigningInformation(code, 0, &mut info) };
+    if result != 0 {
         return None;
     }
-    let value = unsafe { CFDictionaryGetValue(dictionary, key as *const libc::c_void) };
-    if value.is_null()
-        || unsafe { CFGetTypeID(value as CFTypeRef) }
-            != unsafe { core_foundation_sys::string::CFStringGetTypeID() }
-    {
+    std::ptr::NonNull::new(info).map(|info| unsafe { CFRetained::from_raw(info) })
+}
+
+fn cdhash_from_info(info: &CFDictionary) -> Option<String> {
+    let value = cf_dict_value(info, unsafe { &*kSecCodeInfoUnique })?;
+    let data = value.downcast_ref::<CFData>()?;
+    let bytes = unsafe { data.as_bytes_unchecked() };
+    if bytes.is_empty() {
         return None;
     }
-    let mut buffer = [0i8; 512];
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn cf_dict_value(dictionary: &CFDictionary, key: &CFString) -> Option<CFRetained<CFType>> {
+    let mut value: *const libc::c_void = ptr::null();
     let ok = unsafe {
-        CFStringGetCString(
-            value as CFStringRef,
-            buffer.as_mut_ptr(),
-            buffer.len() as isize,
-            kCFStringEncodingUTF8,
-        )
+        dictionary.value_if_present(key as *const CFString as *const libc::c_void, &mut value)
     };
-    if ok == 0 {
+    if !ok || value.is_null() {
         return None;
     }
-    Some(
-        unsafe { CStr::from_ptr(buffer.as_ptr()) }
-            .to_string_lossy()
-            .into_owned(),
-    )
+    std::ptr::NonNull::new(value as *mut CFType)
+        .map(|value| unsafe { CFRetained::retain(value) })
+}
+
+fn cf_string_value(dictionary: &CFDictionary, key: &CFString) -> Option<String> {
+    let value = cf_dict_value(dictionary, key)?;
+    value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
 mod iokit {
     use super::*;
 
+    fn matching(name: &std::ffi::CStr) -> Option<CFRetained<CFDictionary>> {
+        let matching = unsafe { IOServiceMatching(name.as_ptr()) }?;
+        Some(unsafe { CFRetained::cast_unchecked(matching) })
+    }
+
     pub fn disk_bytes() -> Option<(u64, u64)> {
         let mut iterator = 0u32;
-        let matching =
-            unsafe { IOServiceMatching(b"IOBlockStorageDriver\0".as_ptr() as *const libc::c_char) };
-        if matching.is_null() {
-            return None;
-        }
-        let result = unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) };
-        if result != 0 {
+        let matching = matching(c"IOBlockStorageDriver")?;
+        if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut iterator) } != 0 {
             return None;
         }
         let mut read = 0u64;
         let mut write = 0u64;
         loop {
-            let entry = unsafe { IOIteratorNext(iterator) };
+            let entry = IOIteratorNext(iterator);
             if entry == 0 {
                 break;
             }
             if let Some(statistics) = property(entry, "Statistics") {
-                if cf_is_dictionary(statistics) {
+                if let Some(statistics) = statistics.downcast_ref::<CFDictionary>() {
                     read = read.saturating_add(
-                        cf_number(statistics as CFDictionaryRef, "Bytes (Read)").unwrap_or(0)
-                            as u64,
+                        cf_number(statistics, "Bytes (Read)").unwrap_or(0) as u64,
                     );
                     write = write.saturating_add(
-                        cf_number(statistics as CFDictionaryRef, "Bytes (Write)").unwrap_or(0)
-                            as u64,
+                        cf_number(statistics, "Bytes (Write)").unwrap_or(0) as u64,
                     );
                 }
-                unsafe { CFRelease(statistics) };
             }
-            unsafe { IOObjectRelease(entry) };
+            let _ = IOObjectRelease(entry);
         }
-        unsafe { IOObjectRelease(iterator) };
+        let _ = IOObjectRelease(iterator);
         Some((read, write))
     }
 
     pub fn gpu_stats() -> Option<(Option<String>, f32, Option<u64>, Option<u64>)> {
         let mut iterator = 0u32;
-        let matching =
-            unsafe { IOServiceMatching(b"IOAccelerator\0".as_ptr() as *const libc::c_char) };
-        if matching.is_null() {
-            return None;
-        }
-        if unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) } != 0 {
+        let matching = matching(c"IOAccelerator")?;
+        if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut iterator) } != 0 {
             return None;
         }
         let mut found = None;
         loop {
-            let entry = unsafe { IOIteratorNext(iterator) };
+            let entry = IOIteratorNext(iterator);
             if entry == 0 {
                 break;
             }
             if found.is_none() {
                 if let Some(statistics) = property(entry, "PerformanceStatistics") {
-                    if cf_is_dictionary(statistics) {
-                        let percent =
-                            cf_number(statistics as CFDictionaryRef, "Device Utilization %")
-                                .or_else(|| {
-                                    cf_number(
-                                        statistics as CFDictionaryRef,
-                                        "Renderer Utilization %",
-                                    )
-                                })
-                                .map(|value| value as f32)
-                                .unwrap_or(0.0);
-                        let used = cf_number(statistics as CFDictionaryRef, "In use system memory")
+                    if let Some(statistics) = statistics.downcast_ref::<CFDictionary>() {
+                        let percent = cf_number(statistics, "Device Utilization %")
+                            .or_else(|| cf_number(statistics, "Renderer Utilization %"))
+                            .map(|value| value as f32)
+                            .unwrap_or(0.0);
+                        let used = cf_number(statistics, "In use system memory")
                             .map(|value| value as u64);
-                        let total = cf_number(statistics as CFDictionaryRef, "Alloc system memory")
+                        let total = cf_number(statistics, "Alloc system memory")
                             .map(|value| value as u64);
                         let name = property_string(entry, "model");
                         found = Some((name, percent, used, total));
                     }
-                    unsafe { CFRelease(statistics) };
                 }
             }
-            unsafe { IOObjectRelease(entry) };
+            let _ = IOObjectRelease(entry);
         }
-        unsafe { IOObjectRelease(iterator) };
+        let _ = IOObjectRelease(iterator);
         found
     }
 
     pub fn battery_stats() -> Option<(u8, bool)> {
-        let service = unsafe {
-            IOServiceGetMatchingService(
-                0,
-                IOServiceMatching(b"AppleSmartBattery\0".as_ptr() as *const libc::c_char),
-            )
-        };
+        let matching = matching(c"AppleSmartBattery")?;
+        let service = unsafe { IOServiceGetMatchingService(0, Some(matching)) };
         if service == 0 {
             return None;
         }
-        let current = property(service, "CurrentCapacity").and_then(|value| {
-            let result = cf_number_value(value);
-            unsafe { CFRelease(value) };
-            result
-        });
-        let maximum = property(service, "MaxCapacity").and_then(|value| {
-            let result = cf_number_value(value);
-            unsafe { CFRelease(value) };
-            result
-        });
-        let charging = property(service, "IsCharging").and_then(|value| {
-            let result =
-                if unsafe { CFGetTypeID(value as CFTypeRef) } == unsafe { CFBooleanGetTypeID() } {
-                    Some(unsafe { CFBooleanGetValue(value as CFBooleanRef) })
-                } else {
-                    None
-                };
-            unsafe { CFRelease(value) };
-            result
-        });
-        unsafe { IOObjectRelease(service) };
+        let current = property(service, "CurrentCapacity")
+            .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64));
+        let maximum = property(service, "MaxCapacity")
+            .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64));
+        let charging = property(service, "IsCharging")
+            .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool));
+        let _ = IOObjectRelease(service);
         let maximum = maximum.filter(|value| *value > 0)?;
         let percent =
             ((current.unwrap_or(0) as f64 / maximum as f64) * 100.0).clamp(0.0, 100.0) as u8;
@@ -2411,90 +2459,21 @@ mod iokit {
     }
 }
 
-fn cf_key(key: &str) -> CFStringRef {
-    unsafe {
-        CFStringCreateWithCString(
-            kCFAllocatorDefault,
-            key.as_ptr() as *const libc::c_char,
-            kCFStringEncodingUTF8 as u32,
-        )
-    }
-}
-
-fn property(entry: u32, key: &str) -> Option<CFTypeRef> {
-    let key = cf_key(&format!("{key}\0"));
-    if key.is_null() {
-        return None;
-    }
-    let value = unsafe { IORegistryEntryCreateCFProperty(entry, key, ptr::null(), 0) };
-    unsafe { CFRelease(key as CFTypeRef) };
-    (!value.is_null()).then_some(value)
+fn property(entry: u32, key: &str) -> Option<CFRetained<CFType>> {
+    let key = CFString::from_str(key);
+    unsafe { IORegistryEntryCreateCFProperty(entry, Some(&key), None, 0) }
 }
 
 fn property_string(entry: u32, key: &str) -> Option<String> {
     let value = property(entry, key)?;
-    let result = cf_string_from_ref(value);
-    unsafe { CFRelease(value) };
-    result
+    value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
-fn cf_string_from_ref(value: CFTypeRef) -> Option<String> {
-    if value.is_null()
-        || unsafe { CFGetTypeID(value) }
-            != unsafe { core_foundation_sys::string::CFStringGetTypeID() }
-    {
-        return None;
-    }
-    let mut buffer = [0i8; 512];
-    let ok = unsafe {
-        CFStringGetCString(
-            value as CFStringRef,
-            buffer.as_mut_ptr(),
-            buffer.len() as isize,
-            kCFStringEncodingUTF8,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    Some(
-        unsafe { CStr::from_ptr(buffer.as_ptr()) }
-            .to_string_lossy()
-            .into_owned(),
-    )
+fn cf_number(dictionary: &CFDictionary, key: &str) -> Option<i64> {
+    let key = CFString::from_str(key);
+    let value = cf_dict_value(dictionary, &key)?;
+    value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64)
 }
-
-fn cf_is_dictionary(value: CFTypeRef) -> bool {
-    !value.is_null() && unsafe { CFGetTypeID(value) } == unsafe { CFDictionaryGetTypeID() }
-}
-
-fn cf_number(dictionary: CFDictionaryRef, key: &str) -> Option<i64> {
-    let key = cf_key(&format!("{key}\0"));
-    if key.is_null() {
-        return None;
-    }
-    let value = unsafe { CFDictionaryGetValue(dictionary, key as *const libc::c_void) };
-    unsafe { CFRelease(key as CFTypeRef) };
-    if value.is_null()
-        || unsafe { CFGetTypeID(value as CFTypeRef) } != unsafe { CFNumberGetTypeID() }
-    {
-        return None;
-    }
-    Some(cf_number_value(value as CFTypeRef).unwrap_or(0))
-}
-
-fn cf_number_value(value: CFTypeRef) -> Option<i64> {
-    let mut number = 0i64;
-    let ok = unsafe {
-        CFNumberGetValue(
-            value as CFNumberRef,
-            kCFNumberSInt64Type,
-            &mut number as *mut _ as *mut libc::c_void,
-        )
-    };
-    ok.then_some(number)
-}
-
 
 struct MacNetworkSource {
     previous: HashMap<String, (u64, u64, Instant)>,

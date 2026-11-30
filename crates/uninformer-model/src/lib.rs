@@ -66,6 +66,34 @@ pub struct SignatureInfo {
     pub signed: bool,
     pub identifier: Option<String>,
     pub team: Option<String>,
+    /// Code directory hash (macOS) when the platform can read it.
+    pub cdhash: Option<String>,
+}
+
+/// Performance class of a logical CPU, as reported by the platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreKind {
+    Performance,
+    Efficiency,
+    Unknown,
+}
+
+impl CoreKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Performance => "Performance",
+            Self::Efficiency => "Efficiency",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Performance => "P",
+            Self::Efficiency => "E",
+            Self::Unknown => "?",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +125,9 @@ pub struct ProcessRecord {
     pub ppid: u32,
     /// True when the parent PID resolved to a live row in the same sample.
     pub ppid_valid: bool,
+    pub pgid: u32,
+    pub session: u32,
+    pub tty: FieldState<String>,
     pub name: String,
     pub exe: FieldState<String>,
     pub cmdline: FieldState<Vec<String>>,
@@ -106,11 +137,26 @@ pub struct ProcessRecord {
     pub systemd_unit: FieldState<String>,
     pub user: String,
     pub uid: u32,
+    pub gid: u32,
     pub state: ProcessState,
     /// Percent of one CPU; may exceed 100 for multithreaded processes.
     pub cpu_percent: f32,
     pub cpu_time_ns: u64,
+    pub user_time_ns: u64,
+    pub system_time_ns: u64,
     pub memory_bytes: u64,
+    pub virtual_bytes: FieldState<u64>,
+    pub private_bytes: FieldState<u64>,
+    pub compressed_bytes: FieldState<u64>,
+    pub swap_bytes: FieldState<u64>,
+    pub faults: FieldState<u64>,
+    pub pageins: FieldState<u64>,
+    pub wakeups: FieldState<u64>,
+    pub priority: FieldState<i32>,
+    pub nice: FieldState<i32>,
+    pub qos: FieldState<String>,
+    pub cgroup: FieldState<String>,
+    pub container: FieldState<String>,
     pub threads: u32,
     pub disk_read_bps: f32,
     pub disk_write_bps: f32,
@@ -118,6 +164,7 @@ pub struct ProcessRecord {
     pub io_write_bytes: u64,
     pub net_rx_bps: FieldState<f32>,
     pub net_tx_bps: FieldState<f32>,
+    pub connections: FieldState<u32>,
     pub handles: FieldState<u32>,
     pub ports: FieldState<u32>,
     pub energy_nj: FieldState<u64>,
@@ -201,6 +248,10 @@ pub struct SystemSample {
     pub cpu_user_percent: f32,
     pub cpu_system_percent: f32,
     pub per_core: Vec<f32>,
+    /// One entry per logical CPU in `per_core` order.
+    pub core_kinds: Vec<CoreKind>,
+    /// True when the platform reported performance levels for this host.
+    pub core_kinds_resolved: bool,
     pub cpu_brand: String,
     pub mem_total: u64,
     pub mem_used: u64,

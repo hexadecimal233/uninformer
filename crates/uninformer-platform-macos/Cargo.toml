@@ -8,5 +8,6 @@ license.workspace = true
 uninformer-model.workspace = true
 uninformer-platform.workspace = true
 libc.workspace = true
-core-foundation-sys.workspace = true
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBundle", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL"] }
+objc2-io-kit = { version = "0.3.2", default-features = false, features = ["libc"] }
 

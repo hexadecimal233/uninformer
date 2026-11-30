@@ -22,12 +22,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use uninformer_model::{
-    format_bytes, format_rate, format_uptime, CapabilitySet, FieldState, HandleRecord,
+    format_bytes, format_rate, format_uptime, CapabilitySet, CoreKind, FieldState, HandleRecord,
     MemoryRegion, ProcessKey, ProcessRecord, ProcessTable, SourceState, SourceStatus, SystemSample,
     ACTION_KILL, ACTION_PRIORITY, ACTION_QOS, ACTION_RESUME, ACTION_SUSPEND,
 };
 use uninformer_sampler::{SamplerHandle, Stores, Tick};
-use uninformer_tray::{TrayCommand, TrayDisplayMode, TrayHandle};
+use uninformer_tray::{
+    TrayCommand, TrayDisplayMode, TrayHandle, TrayItemConfig, TrayMetric, TrayUpdate,
+};
 
 const ROW_HEIGHT: f32 = 20.0;
 const HEADER_HEIGHT: f32 = 22.0;
@@ -50,7 +52,7 @@ pub fn run(handle: SamplerHandle) -> anyhow::Result<()> {
 
         let stores = handle.stores.clone();
         let tick_rx = handle.subscribe();
-        let (tray, tray_rx) = match TrayHandle::install() {
+        let (tray, tray_rx) = match TrayHandle::install(&settings.tray_items) {
             Some((tray, receiver)) => (Some(tray), Some(receiver)),
             None => (None, None),
         };
@@ -131,6 +133,74 @@ impl UiCell {
             },
         }
     }
+
+    fn formatted_bytes(self) -> Self {
+        match self.tooltip.clone() {
+            Some(reason) => Self {
+                tooltip: Some(reason),
+                ..self
+            },
+            None => Self {
+                text: self
+                    .text
+                    .parse::<u64>()
+                    .map(format_bytes)
+                    .unwrap_or(self.text),
+                ..self
+            },
+        }
+    }
+
+    fn formatted_rate(self) -> Self {
+        match self.tooltip.clone() {
+            Some(reason) => Self {
+                tooltip: Some(reason),
+                ..self
+            },
+            None => Self {
+                text: self
+                    .text
+                    .parse::<f32>()
+                    .map(|value| format_rate(value as f64))
+                    .unwrap_or(self.text),
+                ..self
+            },
+        }
+    }
+
+    fn formatted_percent(self) -> Self {
+        match self.tooltip.clone() {
+            Some(reason) => Self {
+                tooltip: Some(reason),
+                ..self
+            },
+            None => Self {
+                text: self
+                    .text
+                    .parse::<f32>()
+                    .map(|value| format!("{value:.1}%"))
+                    .unwrap_or(self.text),
+                ..self
+            },
+        }
+    }
+
+    fn formatted_energy(self) -> Self {
+        match self.tooltip.clone() {
+            Some(reason) => Self {
+                tooltip: Some(reason),
+                ..self
+            },
+            None => Self {
+                text: self
+                    .text
+                    .parse::<u64>()
+                    .map(format_energy_nj)
+                    .unwrap_or(self.text),
+                ..self
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -154,7 +224,7 @@ struct UiRow {
 struct SectionData {
     id: &'static str,
     title: &'static str,
-    columns: &'static [ColumnSpec],
+    columns: Vec<ColumnSpec>,
     rows: Vec<UiRow>,
 }
 
@@ -190,6 +260,13 @@ struct RuleState {
 }
 
 #[derive(Clone)]
+struct HoverTip {
+    text: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone)]
 struct SparkHover {
     value: f32,
     age: usize,
@@ -202,6 +279,18 @@ struct ContextMenuState {
     target: RowTarget,
     x: f32,
     y: f32,
+}
+
+#[derive(Clone)]
+struct ConfirmState {
+    title: String,
+    message: String,
+    action: ConfirmAction,
+}
+
+#[derive(Clone)]
+enum ConfirmAction {
+    Kill(RowTarget),
 }
 
 #[derive(Clone)]
@@ -233,12 +322,21 @@ type WindowGeometry = (f32, f32, f32, f32);
 #[derive(Clone)]
 struct UiSettings {
     appearance: AppearanceMode,
-    tray_display: TrayDisplayMode,
+    tray_items: Vec<TrayItemConfig>,
     chart_range: u64,
     statistics_range: u64,
     details_range: u64,
     statistics_active: String,
     hidden_series: HashMap<String, HashSet<usize>>,
+    process_columns: Option<ProcessColumnState>,
+    tree_mode: bool,
+    collapsed: HashSet<String>,
+    process_sort: Option<String>,
+    process_sort_desc: bool,
+    statistics_rail_width: f32,
+    peek_visible: bool,
+    peek_height: f32,
+    details_summary_height: f32,
     main_bounds: Option<WindowGeometry>,
     statistics_bounds: Option<WindowGeometry>,
     details_bounds: Option<WindowGeometry>,
@@ -248,12 +346,25 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
-            tray_display: TrayDisplayMode::Both,
+            tray_items: vec![
+                TrayItemConfig::new(TrayMetric::Cpu, TrayDisplayMode::Both),
+                TrayItemConfig::new(TrayMetric::Memory, TrayDisplayMode::Graph),
+                TrayItemConfig::new(TrayMetric::Network, TrayDisplayMode::Text),
+            ],
             chart_range: 300,
             statistics_range: 300,
             details_range: 300,
             statistics_active: String::new(),
             hidden_series: HashMap::new(),
+            process_columns: None,
+            tree_mode: true,
+            collapsed: HashSet::new(),
+            process_sort: Some("cpu".to_string()),
+            process_sort_desc: true,
+            statistics_rail_width: 132.0,
+            peek_visible: false,
+            peek_height: 190.0,
+            details_summary_height: 132.0,
             main_bounds: None,
             statistics_bounds: None,
             details_bounds: None,
@@ -274,6 +385,64 @@ fn parse_geometry(value: &str) -> Option<WindowGeometry> {
         .filter_map(|part| part.trim().parse().ok())
         .collect();
     (parts.len() == 4).then(|| (parts[0], parts[1], parts[2], parts[3]))
+}
+
+fn parse_process_columns(value: &str) -> Option<ProcessColumnState> {
+    if value.is_empty() {
+        return None;
+    }
+    let mut state = ProcessColumnState::default();
+    let mut order = Vec::new();
+    let mut visible = HashSet::new();
+    let mut widths = HashMap::new();
+    for entry in value.split('|') {
+        let mut parts = entry.split(':');
+        let id = parts.next()?.to_string();
+        let shown = parts.next()? == "1";
+        let width = parts.next().and_then(|part| part.parse::<f32>().ok());
+        if column_def(&id).is_none() {
+            continue;
+        }
+        if shown {
+            visible.insert(id.clone());
+        }
+        if let Some(width) = width {
+            widths.insert(id.clone(), width.clamp(40.0, 900.0));
+        }
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    for column in PROCESS_COLUMN_CATALOG {
+        if !order.iter().any(|id| id == column.id) {
+            order.push(column.id.to_string());
+        }
+    }
+    if order.is_empty() {
+        return None;
+    }
+    state.order = order;
+    state.visible = visible;
+    state.widths = widths;
+    Some(state)
+}
+
+fn format_process_columns(state: &ProcessColumnState) -> String {
+    state
+        .order
+        .iter()
+        .map(|id| {
+            let shown = if state.visible.contains(id) { 1 } else { 0 };
+            let width = state
+                .widths
+                .get(id)
+                .copied()
+                .or_else(|| column_def(id).map(|column| column.width))
+                .unwrap_or(80.0);
+            format!("{id}:{shown}:{width:.0}")
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 fn parse_hidden(value: &str) -> HashMap<String, HashSet<usize>> {
@@ -336,18 +505,64 @@ fn load_settings() -> UiSettings {
                     _ => AppearanceMode::System,
                 };
             }
-            "tray_display" => {
-                settings.tray_display = match value.trim() {
-                    "graph" => TrayDisplayMode::Graph,
-                    "text" => TrayDisplayMode::Text,
-                    _ => TrayDisplayMode::Both,
-                };
+            "tray_items" => {
+                settings.tray_items = value
+                    .split(',')
+                    .filter_map(|entry| {
+                        let (metric, mode) = entry.split_once(':')?;
+                        Some(TrayItemConfig::new(
+                            TrayMetric::from_key(metric)?,
+                            TrayDisplayMode::from_key(mode),
+                        ))
+                    })
+                    .collect();
             }
             "chart_range" => settings.chart_range = value.trim().parse().unwrap_or(300),
             "statistics_range" => settings.statistics_range = value.trim().parse().unwrap_or(300),
             "details_range" => settings.details_range = value.trim().parse().unwrap_or(300),
             "statistics_active" => settings.statistics_active = value.trim().to_string(),
             "hidden_series" => settings.hidden_series = parse_hidden(value),
+            "process_columns" => settings.process_columns = parse_process_columns(value.trim()),
+            "tree_mode" => settings.tree_mode = value.trim() != "list",
+            "collapsed" => {
+                settings.collapsed = value
+                    .split(',')
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "statistics_rail_width" => {
+                settings.statistics_rail_width = value
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(132.0)
+                    .clamp(110.0, 420.0)
+            }
+            "peek_visible" => settings.peek_visible = value.trim() == "true",
+            "peek_height" => {
+                settings.peek_height = value
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(190.0)
+                    .clamp(70.0, 640.0)
+            }
+            "details_summary_height" => {
+                settings.details_summary_height = value
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(132.0)
+                    .clamp(60.0, 480.0)
+            }
+            "process_sort" => {
+                let value = value.trim();
+                if let Some((id, desc)) = value.split_once(':') {
+                    settings.process_sort = Some(id.to_string());
+                    settings.process_sort_desc = desc == "desc";
+                } else if value == "none" {
+                    settings.process_sort = None;
+                    settings.process_sort_desc = false;
+                }
+            }
             "main_bounds" => settings.main_bounds = parse_geometry(value),
             "statistics_bounds" => settings.statistics_bounds = parse_geometry(value),
             "details_bounds" => settings.details_bounds = parse_geometry(value),
@@ -367,20 +582,50 @@ fn save_settings(settings: &UiSettings) {
         AppearanceMode::Light => "light",
         AppearanceMode::Dark => "dark",
     };
-    let tray = match settings.tray_display {
-        TrayDisplayMode::Graph => "graph",
-        TrayDisplayMode::Text => "text",
-        TrayDisplayMode::Both => "both",
-        _ => "both",
-    };
+    let tray_items = settings
+        .tray_items
+        .iter()
+        .map(|item| format!("{}:{}", item.metric.key(), item.mode.key()))
+        .collect::<Vec<_>>()
+        .join(",");
     let mut contents = String::new();
     contents.push_str(&format!("appearance={appearance}\n"));
-    contents.push_str(&format!("tray_display={tray}\n"));
+    contents.push_str(&format!("tray_items={tray_items}\n"));
     contents.push_str(&format!("chart_range={}\n", settings.chart_range));
     contents.push_str(&format!("statistics_range={}\n", settings.statistics_range));
     contents.push_str(&format!("details_range={}\n", settings.details_range));
     contents.push_str(&format!("statistics_active={}\n", settings.statistics_active));
     contents.push_str(&format!("hidden_series={}\n", format_hidden(&settings.hidden_series)));
+    if let Some(columns) = &settings.process_columns {
+        contents.push_str(&format!("process_columns={}\n", format_process_columns(columns)));
+    }
+    contents.push_str(&format!(
+        "tree_mode={}\n",
+        if settings.tree_mode { "tree" } else { "list" }
+    ));
+    contents.push_str(&format!(
+        "statistics_rail_width={:.0}\n",
+        settings.statistics_rail_width
+    ));
+    contents.push_str(&format!(
+        "peek_visible={}\n",
+        if settings.peek_visible { "true" } else { "false" }
+    ));
+    contents.push_str(&format!("peek_height={:.0}\n", settings.peek_height));
+    contents.push_str(&format!(
+        "details_summary_height={:.0}\n",
+        settings.details_summary_height
+    ));
+    let mut collapsed: Vec<&str> = settings.collapsed.iter().map(String::as_str).collect();
+    collapsed.sort_unstable();
+    contents.push_str(&format!("collapsed={}\n", collapsed.join(",")));
+    match &settings.process_sort {
+        Some(id) => contents.push_str(&format!(
+            "process_sort={id}:{}\n",
+            if settings.process_sort_desc { "desc" } else { "asc" }
+        )),
+        None => contents.push_str("process_sort=none\n"),
+    }
     for (key, value) in [
         ("main_bounds", settings.main_bounds),
         ("statistics_bounds", settings.statistics_bounds),
@@ -430,10 +675,20 @@ struct Shell {
     tick_rx: Receiver<Tick>,
     tray: Option<TrayHandle>,
     tray_rx: Option<AsyncReceiver<TrayCommand>>,
+    tray_items: Vec<TrayItemConfig>,
     input: Entity<InputState>,
     run_path: Entity<InputState>,
     run_args: Entity<InputState>,
     process: ProcessTableDelegate,
+    process_columns: ProcessColumnState,
+    tree_mode: bool,
+    view_menu_open: bool,
+    columns_open: bool,
+    confirm: Option<ConfirmState>,
+    resize_start: Option<f32>,
+    peek_open: bool,
+    peek_height: f32,
+    column_search: Entity<InputState>,
     page: usize,
     sort_column: usize,
     sort_desc: bool,
@@ -442,6 +697,7 @@ struct Shell {
     active: Option<String>,
     last_click: Option<(String, Instant)>,
     context: Option<ContextMenuState>,
+    hover_tip: Option<HoverTip>,
     spark_hover: Option<SparkHover>,
     spark_history: HashMap<ProcessKey, VecDeque<f32>>,
     spark_origins: HashMap<ProcessKey, Rc<Cell<(f32, f32, f32, f32)>>>,
@@ -457,12 +713,12 @@ struct Shell {
     notice: Option<Notice>,
     paused: bool,
     appearance: AppearanceMode,
-    tray_display: TrayDisplayMode,
     focus_handle: FocusHandle,
     last_bounds: Option<WindowGeometry>,
     _input_sub: Subscription,
     _run_path_sub: Subscription,
     _run_args_sub: Subscription,
+    _column_search_sub: Subscription,
     last_process_generation: u64,
     last_system_generation: u64,
     detail_windows: HashMap<ProcessKey, AnyWindowHandle>,
@@ -481,12 +737,41 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let process_table = stores.processes.load_full();
-        let process = ProcessTableDelegate::new((*process_table).clone(), stores.caps.load_full());
+        let initial_settings = load_settings();
+        let mut process = ProcessTableDelegate::new((*process_table).clone(), stores.caps.load_full());
+        process.set_tree_mode(initial_settings.tree_mode);
+        process.restore_sort(
+            initial_settings.process_sort.clone(),
+            initial_settings.process_sort_desc,
+        );
+        let collapsed = initial_settings
+            .collapsed
+            .iter()
+            .filter_map(|id| {
+                let mut parts = id.split(':');
+                let pid = parts.next()?.parse::<u32>().ok()?;
+                let start = parts.next()?.parse::<u64>().ok()?;
+                Some(ProcessKey { pid, start })
+            })
+            .collect();
+        process.set_collapsed(collapsed);
+        let process_columns = initial_settings
+            .process_columns
+            .clone()
+            .unwrap_or_default();
         let seen: HashSet<ProcessKey> = process_table.rows.iter().map(|row| row.key).collect();
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Filter by name, PID, user, state…"));
         let run_path = cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path"));
         let run_args = cx.new(|cx| InputState::new(window, cx).placeholder("Arguments (no shell expansion)"));
+        let column_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find a column…")
+        });
+        let _column_search_sub = cx.subscribe(&column_search, |_this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -528,16 +813,28 @@ impl Shell {
             }
         });
 
-        Self {
+        let auto_monitor = std::env::var_os("UNINFORMER_SMOKE_MONITOR").is_some();
+        let mut shell = Self {
             _sampler: sampler,
             stores,
             tick_rx,
             tray,
             tray_rx,
+            tray_items: initial_settings.tray_items.clone(),
             input,
             run_path,
             run_args,
             process,
+            process_columns,
+            tree_mode: initial_settings.tree_mode,
+            view_menu_open: false,
+            columns_open: false,
+            confirm: None,
+            resize_start: None,
+            peek_open: initial_settings.peek_visible,
+            peek_height: initial_settings.peek_height,
+            column_search,
+            _column_search_sub,
             page: 0,
             sort_column: 2,
             sort_desc: true,
@@ -546,6 +843,7 @@ impl Shell {
             active: None,
             last_click: None,
             context: None,
+            hover_tip: None,
             spark_hover: None,
             spark_history: HashMap::new(),
             spark_origins: HashMap::new(),
@@ -560,8 +858,7 @@ impl Shell {
             run_error: None,
             notice: None,
             paused: false,
-            appearance: load_settings().appearance,
-            tray_display: load_settings().tray_display,
+            appearance: initial_settings.appearance,
             focus_handle,
             last_bounds: None,
             _input_sub: input_sub,
@@ -572,7 +869,14 @@ impl Shell {
             detail_windows: HashMap::new(),
             monitor_window: None,
             _task: task,
+        };
+        if auto_monitor {
+            shell.open_monitor(cx);
         }
+        if std::env::var("UNINFORMER_DEMO_PANEL").as_deref() == Ok("columns") {
+            shell.columns_open = true;
+        }
+        shell
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -629,19 +933,48 @@ impl Shell {
         let history = self.stores.history.load_full();
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(self.paused);
-            tray.set_display_mode(self.tray_display);
             let mem = if system.sample.mem_total > 0 {
                 system.sample.mem_used as f32 / system.sample.mem_total as f32 * 100.0
             } else {
                 0.0
             };
-            tray.update(
-                system.sample.cpu_percent,
-                mem,
-                system.sample.net_rx_bps,
-                system.sample.net_tx_bps,
-                &history.cpu,
-            );
+            let sensors = self.stores.sensors.load_full();
+            let sensor = sensors
+                .sensors
+                .iter()
+                .filter(|sensor| sensor.unit.contains('C') || sensor.unit.contains('°'))
+                .max_by(|left, right| {
+                    left.value
+                        .value()
+                        .copied()
+                        .unwrap_or(f32::MIN as f64)
+                        .total_cmp(&right.value.value().copied().unwrap_or(f32::MIN as f64))
+                });
+            let sensor_value = sensor
+                .and_then(|sensor| sensor.value.value().copied())
+                .map(|value| value as f32);
+            let sensor_unit = sensor.map(|sensor| sensor.unit.as_str()).unwrap_or("");
+            let gpu_percent = if history.gpu.is_empty() {
+                system.sample.gpu_percent
+            } else {
+                history.gpu.last().copied()
+            };
+            tray.update(TrayUpdate {
+                cpu_percent: system.sample.cpu_percent,
+                memory_percent: mem,
+                net_rx_bps: system.sample.net_rx_bps,
+                net_tx_bps: system.sample.net_tx_bps,
+                disk_read_bps: system.sample.disk_read_bps,
+                disk_write_bps: system.sample.disk_write_bps,
+                gpu_percent,
+                sensor_value,
+                sensor_unit,
+                cpu_history: &history.cpu,
+                mem_history: &history.mem,
+                net_history: &history.net_rx,
+                disk_history: &history.disk_read,
+                gpu_history: &history.gpu,
+            });
         }
 
         let commands: Vec<TrayCommand> = self
@@ -666,12 +999,19 @@ impl Shell {
                 TrayCommand::OpenSettings => self.settings_open = true,
                 TrayCommand::OpenRules => self.rules_open = true,
                 TrayCommand::TogglePause => self.toggle_pause(cx),
-                TrayCommand::SetDisplayMode(mode) => {
-                    self.tray_display = mode;
-                    update_ui_settings(|settings| {
-                        settings.appearance = self.appearance;
-                        settings.tray_display = mode;
-                    });
+                TrayCommand::SetDisplayMode(metric, mode) => {
+                    if let Some(item) = self
+                        .tray_items
+                        .iter_mut()
+                        .find(|item| item.metric == metric)
+                    {
+                        item.mode = mode;
+                    }
+                    if let Some(tray) = self.tray.as_mut() {
+                        tray.set_display_mode(metric, mode);
+                    }
+                    let items = self.tray_items.clone();
+                    update_ui_settings(|settings| settings.tray_items = items);
                 }
                 TrayCommand::Quit => cx.quit(),
                 _ => {}
@@ -699,7 +1039,7 @@ impl Shell {
         self.appearance = appearance;
         update_ui_settings(|settings| {
             settings.appearance = appearance;
-            settings.tray_display = self.tray_display;
+            settings.tray_items = self.tray_items.clone();
         });
         apply_appearance_to_app(appearance, cx);
         cx.notify();
@@ -835,6 +1175,41 @@ impl Shell {
                     })),
             )
             .child(
+                Button::new("view")
+                    .label("View")
+                    .icon(IconName::ChevronDown)
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view_menu_open = !this.view_menu_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("tree-mode")
+                    .label(if self.tree_mode { "Tree" } else { "List" })
+                    .icon(if self.tree_mode { IconName::ListTree } else { IconName::List })
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tree_mode = !this.tree_mode;
+                        this.process.set_tree_mode(this.tree_mode);
+                        this.persist_layout();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("columns")
+                    .label("Columns")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.columns_open = true;
+                        this.view_menu_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("rules")
                     .label("Rules")
                     .icon(IconName::ListTree)
@@ -888,7 +1263,15 @@ impl Shell {
                         this.sort_desc = true;
                         this.active = None;
                         this.selected.clear();
-                        this.process.set_sort(page.columns[page.default_sort].id, true);
+                        if index == 0 {
+                            let (sort_id, desc) = this
+                                .process
+                                .sort_state();
+                            this.process.restore_sort(sort_id, desc);
+                        } else if let Some(column) = page.columns.get(page.default_sort) {
+                            this.process.set_sort(column.id, true);
+                        }
+                        this.persist_layout();
                         cx.notify();
                     }))
                     .child(page.label),
@@ -963,9 +1346,9 @@ impl Shell {
         for (section_index, section) in data.sections.into_iter().enumerate() {
             let rows = Arc::new(section.rows);
             let count = rows.len();
-            let columns = section.columns;
+            let columns = section.columns.clone();
             let id = section.id;
-            let header = table_header(id, columns, self, cx);
+            let header = table_header(id, &columns, self, cx);
             let body = if count == 0 {
                 div()
                     .flex_1()
@@ -985,7 +1368,7 @@ impl Shell {
                         range
                             .map(|index| {
                                 let row = rows_for_render[index].clone();
-                                this.render_ui_row(row, columns, cx)
+                                this.render_ui_row(row, &columns, cx)
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -1039,7 +1422,7 @@ impl Shell {
     fn render_ui_row(
         &mut self,
         row: UiRow,
-        columns: &'static [ColumnSpec],
+        columns: &[ColumnSpec],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().colors;
@@ -1089,8 +1472,8 @@ impl Shell {
                 this.active = Some(target_context.id.clone());
                 cx.notify();
             }));
-        for (index, column) in columns.iter().enumerate() {
-            let Some(cell) = row.cells.get(index) else {
+        for column in columns.iter() {
+            let Some(cell) = column_index(column.id).and_then(|index| row.cells.get(index)) else {
                 continue;
             };
             element = element.child(self.render_ui_cell(
@@ -1163,11 +1546,18 @@ impl Shell {
             element = element.child(div().w(px(depth as f32 * 11.0)));
         }
         if cell.text.is_empty() && cell.tooltip.is_some() {
-            element = element.child(
-                Icon::new(IconName::Lock)
-                    .size(px(12.0))
-                    .text_color(theme.muted_foreground),
-            );
+            element = element
+                .child(
+                    Icon::new(IconName::Lock)
+                        .size(px(11.0))
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("–"),
+                );
         } else if let Some(values) = &cell.spark {
             let key = target.process;
             let spark = self.render_sparkline(key, values, (column.width - 38.0).max(20.0), cx);
@@ -1193,9 +1583,21 @@ impl Shell {
                 column.id.hash(&mut hasher);
                 hasher.finish() as usize
             };
+            let hover_text = reason.clone();
             return element
                 .id(("cell", hash))
-                .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    this.hover_tip = Some(HoverTip {
+                        text: hover_text.clone(),
+                        x: event.position.x.as_f32(),
+                        y: event.position.y.as_f32(),
+                    });
+                    cx.notify();
+                }))
+                .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                    this.hover_tip = None;
+                    cx.notify();
+                }))
                 .into_any_element();
         }
         element.into_any_element()
@@ -1367,6 +1769,9 @@ impl Shell {
                 self.rules_open = false;
                 self.settings_open = false;
                 self.run_open = false;
+                self.view_menu_open = false;
+                self.columns_open = false;
+                self.confirm = None;
                 self.spark_hover = None;
                 cx.notify();
             }
@@ -1376,6 +1781,10 @@ impl Shell {
             "p" if event.keystroke.modifiers.platform => {
                 self.toggle_pause(cx);
             }
+            "+" | "=" if event.keystroke.modifiers.platform || event.keystroke.modifiers.control => {
+                self.fit_all();
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -1383,6 +1792,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        self.persist_layout();
         if let Some(bounds) = self.last_bounds {
             update_ui_settings(|settings| settings.main_bounds = Some(bounds));
         }
@@ -1404,6 +1814,11 @@ impl Render for Shell {
             bounds.size.width.as_f32(),
             bounds.size.height.as_f32(),
         ));
+        let window_dims = (
+            bounds.size.width.as_f32(),
+            bounds.size.height.as_f32(),
+        );
+        let hover_tip = self.hover_tip.clone();
         let toolbar = self.toolbar(cx);
         let tabs = self.tab_strip(cx);
         let page = self.render_page(cx);
@@ -1412,6 +1827,11 @@ impl Render for Shell {
         let rules_open = self.rules_open;
         let settings_open = self.settings_open;
         let run_open = self.run_open;
+        let view_open = self.view_menu_open;
+        let columns_open = self.columns_open;
+        let confirm_open = self.confirm.is_some();
+        let peek_open = self.peek_open;
+        let peek_height = self.peek_height;
         let spark = self.spark_hover.clone();
         div()
             .size_full()
@@ -1422,100 +1842,276 @@ impl Render for Shell {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.on_key(event, cx);
             }))
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.axis != PaneAxis::Vertical {
+                        return;
+                    }
+                    let _ = drag;
+                    let remaining = event.bounds.origin.y.as_f32()
+                        + event.bounds.size.height.as_f32()
+                        - event.event.position.y.as_f32()
+                        - 22.0;
+                    this.peek_height = remaining.clamp(70.0, 640.0);
+                    cx.notify();
+                },
+            ))
+            .on_drop(cx.listener(|this, _drag: &PaneDrag, _, cx| {
+                this.persist_layout();
+                cx.notify();
+            }))
             .bg(cx.theme().colors.background)
             .text_color(cx.theme().colors.foreground)
             .child(toolbar)
             .child(tabs)
             .child(page)
+            .when(peek_open, |this| this.child(self.peek_pane(cx)))
             .child(status)
             .when_some(context, |this, state| this.child(self.context_menu(state, cx)))
-            .when_some(spark, |this, hover| this.child(self.spark_tooltip(hover, cx)))
+            .when_some(spark, |this, hover| {
+                this.child(Self::smart_tooltip(
+                    format!("{}s ago · {:.1}%", hover.age, hover.value),
+                    hover.x,
+                    hover.y,
+                    window_dims,
+                    cx.theme().colors,
+                ))
+            })
+            .when_some(hover_tip, |this, tip| {
+                this.child(Self::smart_tooltip(
+                    tip.text,
+                    tip.x,
+                    tip.y,
+                    window_dims,
+                    cx.theme().colors,
+                ))
+            })
+            .when(view_open, |this| this.child(self.view_menu(cx)))
             .when(rules_open, |this| this.child(self.rules_panel(cx)))
             .when(settings_open, |this| this.child(self.settings_panel(cx)))
+            .when(columns_open, |this| this.child(self.columns_panel(cx)))
+            .when(confirm_open, |this| this.child(self.confirm_panel(cx)))
             .when(run_open, |this| this.child(self.run_panel(cx)))
     }
 }
 
-const PROCESS_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec { id: "name", label: "Name", width: 232.0, right: false },
-    ColumnSpec { id: "pid", label: "PID", width: 58.0, right: true },
-    ColumnSpec { id: "cpu", label: "CPU", width: 88.0, right: true },
-    ColumnSpec { id: "memory", label: "Memory", width: 82.0, right: true },
-    ColumnSpec { id: "disk-read", label: "Disk R", width: 74.0, right: true },
-    ColumnSpec { id: "disk-write", label: "Disk W", width: 74.0, right: true },
-    ColumnSpec { id: "network", label: "Network", width: 86.0, right: true },
-    ColumnSpec { id: "handles", label: "Handles", width: 58.0, right: true },
-    ColumnSpec { id: "gpu", label: "GPU", width: 54.0, right: true },
-    ColumnSpec { id: "threads", label: "Threads", width: 56.0, right: true },
-    ColumnSpec { id: "user", label: "User", width: 88.0, right: false },
-    ColumnSpec { id: "state", label: "State", width: 76.0, right: false },
-    ColumnSpec { id: "signature", label: "Signature", width: 108.0, right: false },
+struct ColumnDef {
+    id: &'static str,
+    label: &'static str,
+    group: &'static str,
+    width: f32,
+    right: bool,
+    default_visible: bool,
+}
+
+const PROCESS_COLUMN_CATALOG: &[ColumnDef] = &[
+    ColumnDef { id: "name", label: "Name", group: "Process", width: 236.0, right: false, default_visible: true },
+    ColumnDef { id: "pid", label: "PID", group: "Process", width: 58.0, right: true, default_visible: true },
+    ColumnDef { id: "ppid", label: "PPID", group: "Process", width: 58.0, right: true, default_visible: true },
+    ColumnDef { id: "pgid", label: "PGID", group: "Process", width: 58.0, right: true, default_visible: false },
+    ColumnDef { id: "session", label: "Session", group: "Process", width: 64.0, right: true, default_visible: false },
+    ColumnDef { id: "tty", label: "TTY", group: "Process", width: 74.0, right: false, default_visible: false },
+    ColumnDef { id: "user", label: "User", group: "Process", width: 88.0, right: false, default_visible: true },
+    ColumnDef { id: "uid", label: "UID", group: "Process", width: 54.0, right: true, default_visible: false },
+    ColumnDef { id: "gid", label: "GID", group: "Process", width: 54.0, right: true, default_visible: false },
+    ColumnDef { id: "state", label: "State", group: "Process", width: 76.0, right: false, default_visible: true },
+    ColumnDef { id: "cpu", label: "CPU", group: "CPU", width: 92.0, right: true, default_visible: true },
+    ColumnDef { id: "cpu-time", label: "CPU time", group: "CPU", width: 82.0, right: true, default_visible: false },
+    ColumnDef { id: "user-time", label: "User time", group: "CPU", width: 82.0, right: true, default_visible: false },
+    ColumnDef { id: "system-time", label: "System time", group: "CPU", width: 86.0, right: true, default_visible: false },
+    ColumnDef { id: "start", label: "Start", group: "Process", width: 78.0, right: false, default_visible: false },
+    ColumnDef { id: "elapsed", label: "Elapsed", group: "Process", width: 82.0, right: true, default_visible: false },
+    ColumnDef { id: "cmdline", label: "Command line", group: "Process", width: 320.0, right: false, default_visible: false },
+    ColumnDef { id: "exe", label: "Executable", group: "Process", width: 300.0, right: false, default_visible: false },
+    ColumnDef { id: "cwd", label: "Working directory", group: "Process", width: 260.0, right: false, default_visible: false },
+    ColumnDef { id: "bundle", label: "Bundle", group: "Process", width: 190.0, right: false, default_visible: false },
+    ColumnDef { id: "launchd", label: "launchd job", group: "Process", width: 190.0, right: false, default_visible: false },
+    ColumnDef { id: "systemd", label: "systemd unit", group: "Process", width: 190.0, right: false, default_visible: false },
+    ColumnDef { id: "arch", label: "Architecture", group: "Process", width: 82.0, right: false, default_visible: false },
+    ColumnDef { id: "translated", label: "Translated", group: "Process", width: 78.0, right: false, default_visible: false },
+    ColumnDef { id: "signature", label: "Signature", group: "Security", width: 118.0, right: false, default_visible: true },
+    ColumnDef { id: "team", label: "Team ID", group: "Security", width: 104.0, right: false, default_visible: false },
+    ColumnDef { id: "cdhash", label: "CDHash", group: "Security", width: 130.0, right: false, default_visible: false },
+    ColumnDef { id: "priority", label: "Priority", group: "Scheduling", width: 64.0, right: true, default_visible: false },
+    ColumnDef { id: "nice", label: "Nice", group: "Scheduling", width: 54.0, right: true, default_visible: false },
+    ColumnDef { id: "qos", label: "QoS / policy", group: "Scheduling", width: 106.0, right: false, default_visible: false },
+    ColumnDef { id: "threads", label: "Threads", group: "Process", width: 58.0, right: true, default_visible: true },
+    ColumnDef { id: "handles", label: "Handles / FDs", group: "Process", width: 82.0, right: true, default_visible: true },
+    ColumnDef { id: "ports", label: "Ports / sockets", group: "Process", width: 92.0, right: true, default_visible: false },
+    ColumnDef { id: "memory", label: "Resident", group: "Memory", width: 84.0, right: true, default_visible: true },
+    ColumnDef { id: "virtual", label: "Virtual", group: "Memory", width: 84.0, right: true, default_visible: false },
+    ColumnDef { id: "private", label: "Private", group: "Memory", width: 84.0, right: true, default_visible: false },
+    ColumnDef { id: "compressed", label: "Compressed", group: "Memory", width: 88.0, right: true, default_visible: false },
+    ColumnDef { id: "swap", label: "Swap", group: "Memory", width: 76.0, right: true, default_visible: false },
+    ColumnDef { id: "faults", label: "Faults", group: "Memory", width: 74.0, right: true, default_visible: false },
+    ColumnDef { id: "pageins", label: "Page-ins", group: "Memory", width: 74.0, right: true, default_visible: false },
+    ColumnDef { id: "wakeups", label: "Wakeups", group: "CPU", width: 74.0, right: true, default_visible: false },
+    ColumnDef { id: "disk-read", label: "Disk read", group: "I/O", width: 84.0, right: true, default_visible: true },
+    ColumnDef { id: "disk-write", label: "Disk write", group: "I/O", width: 84.0, right: true, default_visible: true },
+    ColumnDef { id: "io-read", label: "I/O read bytes", group: "I/O", width: 96.0, right: true, default_visible: false },
+    ColumnDef { id: "io-write", label: "I/O write bytes", group: "I/O", width: 100.0, right: true, default_visible: false },
+    ColumnDef { id: "network", label: "Network", group: "Network", width: 150.0, right: true, default_visible: true },
+    ColumnDef { id: "net-rx", label: "Net RX", group: "Network", width: 84.0, right: true, default_visible: false },
+    ColumnDef { id: "net-tx", label: "Net TX", group: "Network", width: 84.0, right: true, default_visible: false },
+    ColumnDef { id: "connections", label: "Connections", group: "Network", width: 90.0, right: true, default_visible: false },
+    ColumnDef { id: "gpu", label: "GPU", group: "GPU", width: 58.0, right: true, default_visible: false },
+    ColumnDef { id: "energy", label: "Energy", group: "Power", width: 76.0, right: true, default_visible: false },
+    ColumnDef { id: "cgroup", label: "cgroup", group: "Container", width: 190.0, right: false, default_visible: false },
+    ColumnDef { id: "container", label: "Container", group: "Container", width: 118.0, right: false, default_visible: false },
 ];
 
-const SERVICE_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec { id: "label", label: "Label", width: 300.0, right: false },
-    ColumnSpec { id: "state", label: "State", width: 90.0, right: false },
-    ColumnSpec { id: "pid", label: "PID", width: 64.0, right: true },
-    ColumnSpec { id: "type", label: "Type", width: 100.0, right: false },
-    ColumnSpec { id: "domain", label: "Domain", width: 80.0, right: false },
-    ColumnSpec { id: "path", label: "Path", width: 390.0, right: false },
-    ColumnSpec { id: "description", label: "Description", width: 280.0, right: false },
-];
+fn column_def(id: &str) -> Option<&'static ColumnDef> {
+    PROCESS_COLUMN_CATALOG.iter().find(|column| column.id == id)
+}
 
-const NETWORK_FLOW_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec { id: "process", label: "Process", width: 180.0, right: false },
-    ColumnSpec { id: "pid", label: "PID", width: 64.0, right: true },
-    ColumnSpec { id: "proto", label: "Proto", width: 60.0, right: false },
-    ColumnSpec { id: "local", label: "Local", width: 230.0, right: false },
-    ColumnSpec { id: "remote", label: "Remote", width: 230.0, right: false },
-    ColumnSpec { id: "state", label: "State", width: 110.0, right: false },
-    ColumnSpec { id: "rx", label: "RX", width: 100.0, right: true },
-    ColumnSpec { id: "tx", label: "TX", width: 100.0, right: true },
-];
+fn column_index(id: &str) -> Option<usize> {
+    PROCESS_COLUMN_CATALOG.iter().position(|column| column.id == id)
+}
 
-const NETWORK_INTERFACE_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec { id: "name", label: "Interface", width: 130.0, right: false },
-    ColumnSpec { id: "addresses", label: "Addresses", width: 320.0, right: false },
-    ColumnSpec { id: "state", label: "State", width: 80.0, right: false },
-    ColumnSpec { id: "rx", label: "RX", width: 120.0, right: true },
-    ColumnSpec { id: "tx", label: "TX", width: 120.0, right: true },
-    ColumnSpec { id: "rx-rate", label: "RX rate", width: 110.0, right: true },
-    ColumnSpec { id: "tx-rate", label: "TX rate", width: 110.0, right: true },
-];
+fn format_duration_ns(ns: u64) -> String {
+    let seconds = ns / 1_000_000_000;
+    if seconds >= 3600 {
+        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else if seconds > 0 {
+        format!("{seconds}s")
+    } else {
+        format!("{}ms", ns / 1_000_000)
+    }
+}
 
-const MAIN_PAGES: &[PageSpec] = &[
-    PageSpec {
-        id: "processes",
-        label: "Processes",
-        columns: PROCESS_COLUMNS,
-        default_sort: 2,
-        build: build_process_page,
-    },
-    PageSpec {
-        id: "services",
-        label: "Services",
-        columns: SERVICE_COLUMNS,
-        default_sort: 0,
-        build: build_services_page,
-    },
-    PageSpec {
-        id: "network",
-        label: "Network",
-        columns: NETWORK_FLOW_COLUMNS,
-        default_sort: 0,
-        build: build_network_page,
-    },
-];
+fn format_energy_nj(nj: u64) -> String {
+    if nj >= 1_000_000_000 {
+        format!("{:.2} J", nj as f64 / 1e9)
+    } else if nj >= 1_000_000 {
+        format!("{:.1} mJ", nj as f64 / 1e6)
+    } else {
+        format!("{nj} nJ")
+    }
+}
 
-fn default_rules() -> Vec<RuleState> {
-    vec![
-        RuleState { id: "new", label: "New process", tone: Tone::Success, enabled: true },
-        RuleState { id: "exited", label: "Exited process", tone: Tone::Danger, enabled: true },
-        RuleState { id: "suspended", label: "Suspended process", tone: Tone::Warning, enabled: true },
-        RuleState { id: "root", label: "Root-owned process", tone: Tone::Accent, enabled: true },
-        RuleState { id: "unsigned", label: "Unsigned process", tone: Tone::Danger, enabled: true },
-        RuleState { id: "helper-denied", label: "Helper unavailable", tone: Tone::Muted, enabled: true },
-    ]
+fn format_epoch_short(secs: u64) -> String {
+    if secs == 0 {
+        return "Unknown".to_string();
+    }
+    let mut time: libc::tm = unsafe { std::mem::zeroed() };
+    let secs = secs.min(i64::MAX as u64) as i64;
+    let ok = unsafe { libc::localtime_r(&secs, &mut time) };
+    if ok.is_null() {
+        return "Unknown".to_string();
+    }
+    format!("{:02}:{:02}", time.tm_hour, time.tm_min)
+}
+
+fn process_cell(id: &str, record: &ProcessRecord, now_secs: u64) -> UiCell {
+    let unavailable = |reason: &str| UiCell {
+        text: String::new(),
+        tone: Tone::Muted,
+        spark: None,
+        tooltip: Some(reason.to_string()),
+    };
+    match id {
+        "name" => name_cell(record),
+        "pid" => UiCell::text(record.key.pid.to_string(), Tone::Muted),
+        "ppid" => UiCell::text(record.ppid.to_string(), Tone::Muted),
+        "pgid" => UiCell::text(record.pgid.to_string(), Tone::Muted),
+        "session" => UiCell::text(record.session.to_string(), Tone::Muted),
+        "tty" => UiCell::state(&record.tty, Tone::Muted),
+        "user" => UiCell::text(record.user.clone(), Tone::Muted),
+        "uid" => UiCell::text(record.uid.to_string(), Tone::Muted),
+        "gid" => UiCell::text(record.gid.to_string(), Tone::Muted),
+        "state" => UiCell::text(record.state.label(), state_tone(record.state)),
+        "cpu" => UiCell::text(record.cpu_label(), Tone::Normal),
+        "cpu-time" => UiCell::text(format_duration_ns(record.cpu_time_ns), Tone::Muted),
+        "user-time" => UiCell::text(format_duration_ns(record.user_time_ns), Tone::Muted),
+        "system-time" => UiCell::text(format_duration_ns(record.system_time_ns), Tone::Muted),
+        "start" => UiCell::text(format_epoch_short(record.start_time_secs), Tone::Muted),
+        "elapsed" => {
+            let elapsed = now_secs.saturating_sub(record.start_time_secs);
+            UiCell::text(format_uptime(elapsed), Tone::Muted)
+        }
+        "cmdline" => match &record.cmdline {
+            FieldState::Value(args) => UiCell::text(args.join(" "), Tone::Muted),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "exe" => UiCell::state(&record.exe, Tone::Muted),
+        "cwd" => UiCell::state(&record.cwd, Tone::Muted),
+        "bundle" => UiCell::state(&record.bundle_id, Tone::Muted),
+        "launchd" => UiCell::state(&record.launchd_label, Tone::Muted),
+        "systemd" => UiCell::state(&record.systemd_unit, Tone::Muted),
+        "arch" => match &record.arch {
+            FieldState::Value(arch) => UiCell::text(arch.label.clone(), Tone::Muted),
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "translated" => match &record.arch {
+            FieldState::Value(arch) => {
+                UiCell::text(if arch.translated { "Yes" } else { "No" }, Tone::Muted)
+            }
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "signature" => signature_cell(record),
+        "team" => match &record.signature {
+            FieldState::Value(info) => match &info.team {
+                Some(team) => UiCell::text(team.clone(), Tone::Muted),
+                None => unavailable("No signing team identifier"),
+            },
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "cdhash" => match &record.signature {
+            FieldState::Value(info) => match &info.cdhash {
+                Some(hash) => UiCell::text(hash.chars().take(16).collect::<String>(), Tone::Muted),
+                None => unavailable("No code directory hash"),
+            },
+            FieldState::Unavailable(reason) => unavailable(reason),
+        },
+        "priority" => UiCell::state(&record.priority, Tone::Muted),
+        "nice" => UiCell::state(&record.nice, Tone::Muted),
+        "qos" => UiCell::state(&record.qos, Tone::Muted),
+        "threads" => UiCell::text(record.threads.to_string(), Tone::Muted),
+        "handles" => UiCell::state(&record.handles, Tone::Normal),
+        "ports" => UiCell::state(&record.ports, Tone::Muted),
+        "memory" => UiCell::text(format_bytes(record.memory_bytes), Tone::Normal),
+        "virtual" => UiCell::state(&record.virtual_bytes, Tone::Muted).formatted_bytes(),
+        "private" => UiCell::state(&record.private_bytes, Tone::Muted).formatted_bytes(),
+        "compressed" => UiCell::state(&record.compressed_bytes, Tone::Muted).formatted_bytes(),
+        "swap" => UiCell::state(&record.swap_bytes, Tone::Muted).formatted_bytes(),
+        "faults" => UiCell::state(&record.faults, Tone::Muted),
+        "pageins" => UiCell::state(&record.pageins, Tone::Muted),
+        "wakeups" => UiCell::state(&record.wakeups, Tone::Muted),
+        "disk-read" => UiCell::text(format_rate(record.disk_read_bps as f64), Tone::Muted),
+        "disk-write" => UiCell::text(format_rate(record.disk_write_bps as f64), Tone::Muted),
+        "io-read" => UiCell::text(format_bytes(record.io_read_bytes), Tone::Muted),
+        "io-write" => UiCell::text(format_bytes(record.io_write_bytes), Tone::Muted),
+        "network" => {
+            let reason = match (&record.net_rx_bps, &record.net_tx_bps) {
+                (FieldState::Unavailable(first), FieldState::Unavailable(second)) => {
+                    Some(combined_reason(first, second))
+                }
+                _ => None,
+            };
+            UiCell {
+                text: match (&record.net_rx_bps, &record.net_tx_bps) {
+                    (FieldState::Value(rx), FieldState::Value(tx)) => {
+                        format!("RX {} TX {}", format_rate(*rx as f64), format_rate(*tx as f64))
+                    }
+                    _ => String::new(),
+                },
+                tone: Tone::Muted,
+                spark: None,
+                tooltip: reason,
+            }
+        }
+        "net-rx" => UiCell::state(&record.net_rx_bps, Tone::Muted).formatted_rate(),
+        "net-tx" => UiCell::state(&record.net_tx_bps, Tone::Muted).formatted_rate(),
+        "connections" => UiCell::state(&record.connections, Tone::Muted),
+        "gpu" => UiCell::state(&record.gpu_percent, Tone::Muted).formatted_percent(),
+        "energy" => UiCell::state(&record.energy_nj, Tone::Muted).formatted_energy(),
+        "cgroup" => UiCell::state(&record.cgroup, Tone::Muted),
+        "container" => UiCell::state(&record.container, Tone::Muted),
+        _ => UiCell::text(String::new(), Tone::Muted),
+    }
 }
 
 fn process_key_id(key: ProcessKey) -> String {
@@ -1544,6 +2140,10 @@ fn combined_reason(first: &str, second: &str) -> String {
 
 fn build_process_page(shell: &Shell) -> PageData {
     let mut rows = Vec::new();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
     for (index, visible) in shell.process.visible.iter().enumerate() {
         let Some(record) = shell.process.table.rows.get(visible.record) else {
             continue;
@@ -1562,42 +2162,18 @@ fn build_process_page(shell: &Shell) -> PageData {
             .get(&record.key)
             .map(|values| values.iter().copied().collect::<Vec<_>>())
             .unwrap_or_default();
-        let network_reason = match (&record.net_rx_bps, &record.net_tx_bps) {
-            (FieldState::Unavailable(first), FieldState::Unavailable(second)) => {
-                Some(combined_reason(first, second))
+        let mut cells: Vec<UiCell> = PROCESS_COLUMN_CATALOG
+            .iter()
+            .map(|column| process_cell(column.id, record, now_secs))
+            .collect();
+        if let Some(cpu_index) = PROCESS_COLUMN_CATALOG
+            .iter()
+            .position(|column| column.id == "cpu")
+        {
+            if let Some(cell) = cells.get_mut(cpu_index) {
+                cell.spark = Some(history.clone());
             }
-            _ => None,
-        };
-        let cells = vec![
-            name_cell(record),
-            UiCell::text(record.key.pid.to_string(), Tone::Muted),
-            UiCell {
-                text: record.cpu_label(),
-                tone: Tone::Normal,
-                spark: Some(history),
-                tooltip: None,
-            },
-            UiCell::text(format_bytes(record.memory_bytes), Tone::Normal),
-            UiCell::text(format_rate(record.disk_read_bps as f64), Tone::Muted),
-            UiCell::text(format_rate(record.disk_write_bps as f64), Tone::Muted),
-            UiCell {
-                text: match (&record.net_rx_bps, &record.net_tx_bps) {
-                    (FieldState::Value(rx), FieldState::Value(tx)) => {
-                        format!("RX {} TX {}", format_rate(*rx as f64), format_rate(*tx as f64))
-                    }
-                    _ => String::new(),
-                },
-                tone: Tone::Muted,
-                spark: None,
-                tooltip: network_reason,
-            },
-            UiCell::state(&record.handles, Tone::Normal),
-            UiCell::state(&record.gpu_percent, Tone::Normal),
-            UiCell::text(record.threads.to_string(), Tone::Muted),
-            UiCell::text(record.user.clone(), Tone::Muted),
-            UiCell::text(record.state.label(), state_tone(record.state)),
-            signature_cell(record),
-        ];
+        }
         let selected = shell.selected.contains(&target.id);
         rows.push(UiRow {
             target,
@@ -1613,7 +2189,7 @@ fn build_process_page(shell: &Shell) -> PageData {
         sections: vec![SectionData {
             id: "processes",
             title: "Processes",
-            columns: PROCESS_COLUMNS,
+            columns: shell.process_columns.visible_in_order(),
             rows,
         }],
         sources: Vec::new(),
@@ -1649,6 +2225,28 @@ fn state_tone(state: uninformer_model::ProcessState) -> Tone {
         uninformer_model::ProcessState::Stopped => Tone::Warning,
         uninformer_model::ProcessState::Zombie => Tone::Danger,
         uninformer_model::ProcessState::Idle | uninformer_model::ProcessState::Unknown => Tone::Muted,
+    }
+}
+
+fn signature_label(record: &ProcessRecord) -> String {
+    match &record.signature {
+        FieldState::Value(info) if info.signed => {
+            let mut label = info
+                .identifier
+                .clone()
+                .unwrap_or_else(|| "signed".to_string());
+            if let Some(team) = &info.team {
+                label.push_str(" · team ");
+                label.push_str(team);
+            }
+            if let Some(cdhash) = &info.cdhash {
+                label.push_str(" · ");
+                label.push_str(&cdhash.chars().take(16).collect::<String>());
+            }
+            label
+        }
+        FieldState::Value(_) => "unsigned".to_string(),
+        FieldState::Unavailable(reason) => reason.clone(),
     }
 }
 
@@ -1754,7 +2352,7 @@ fn build_services_page(shell: &Shell) -> PageData {
         sections: vec![SectionData {
             id: "services",
             title: "Services",
-            columns: SERVICE_COLUMNS,
+            columns: SERVICE_COLUMNS.to_vec(),
             rows,
         }],
         sources: snapshot.sources.clone(),
@@ -1829,13 +2427,13 @@ fn build_network_page(shell: &Shell) -> PageData {
             SectionData {
                 id: "network-flows",
                 title: "Connections",
-                columns: NETWORK_FLOW_COLUMNS,
+                columns: NETWORK_FLOW_COLUMNS.to_vec(),
                 rows: flows,
             },
             SectionData {
                 id: "network-interfaces",
                 title: "Interfaces",
-                columns: NETWORK_INTERFACE_COLUMNS,
+                columns: NETWORK_INTERFACE_COLUMNS.to_vec(),
                 rows: interfaces,
             },
         ],
@@ -1892,11 +2490,13 @@ fn sort_ui_rows(rows: &mut [UiRow], column: usize, descending: bool) {
 
 fn table_header(
     id: &'static str,
-    columns: &'static [ColumnSpec],
+    columns: &[ColumnSpec],
     shell: &mut Shell,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     let theme = cx.theme().colors;
+    let process_page = id == "processes";
+    let (sort_id, sort_desc) = shell.process.sort_state();
     let mut row = div()
         .id(ElementId::Name(format!("header-row-{}", id).into()))
         .h(px(HEADER_HEIGHT))
@@ -1907,32 +2507,71 @@ fn table_header(
         .border_b_1()
         .border_color(theme.border)
         .text_size(px(12.0))
-        .text_color(theme.muted_foreground);
+        .text_color(theme.muted_foreground)
+        .on_drag_move(cx.listener(
+            |this, event: &DragMoveEvent<ColumnResizeDrag>, _, cx| {
+                let drag = event.drag(cx);
+                let start = *this.resize_start.get_or_insert(event.event.position.x.as_f32());
+                let delta = event.event.position.x.as_f32() - start;
+                let width = (drag.start_width + delta).clamp(40.0, 900.0);
+                this.process_columns.widths.insert(drag.id.clone(), width);
+                cx.notify();
+            },
+        ))
+        .on_drop(cx.listener(|this, _drag: &ColumnResizeDrag, _, cx| {
+            this.resize_start = None;
+            this.persist_layout();
+            cx.notify();
+        }));
     for (index, column) in columns.iter().enumerate() {
-        let sorted = shell.sort_column == index;
-        let descending = shell.sort_desc;
-        let column_id = column.id;
+        let sorted = process_page && sort_id.as_deref() == Some(column.id);
+        let descending = sort_desc;
+        let column_id = column.id.to_string();
+        let click_id = column.id.to_string();
+        let drag_label = column.label.to_string();
+        let drag_id = column.id.to_string();
+        let resize_id = column.id.to_string();
+        let resize_width = column.width;
+        let fit_id = column.id.to_string();
         let mut cell = div()
             .id(ElementId::Name(format!("header-{}-{}", id, index).into()))
             .w(px(column.width))
             .h_full()
+            .relative()
             .flex()
             .items_center()
             .px(px(4.0))
             .gap_1()
             .overflow_hidden()
             .when(column.right, |this| this.justify_end())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.sort_column == index {
-                    this.sort_desc = !this.sort_desc;
-                } else {
-                    this.sort_column = index;
-                    this.sort_desc = true;
+            .when(process_page, |this| {
+                this.on_drag(
+                    ColumnDrag { id: drag_id.clone(), label: drag_label.clone() },
+                    |drag, _offset, _, cx| cx.new(|_| (*drag).clone()),
+                )
+                .on_drop(cx.listener(move |this, drag: &ColumnDrag, _, cx| {
+                    this.move_column(&drag.id.clone(), &column_id.clone(), cx);
+                }))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if !process_page {
+                    return;
                 }
-                this.process.set_sort(column_id, this.sort_desc);
+                if matches!(event, ClickEvent::Mouse(mouse) if mouse.down.click_count >= 2) {
+                    return;
+                }
+                let (sort, _desc) = this.process.cycle_sort(&click_id);
+                this.sort_column = this
+                    .process_columns
+                    .visible_in_order()
+                    .iter()
+                    .position(|column| Some(column.id.to_string()) == sort)
+                    .unwrap_or(index);
+                this.sort_desc = this.process.sort_state().1;
+                this.persist_layout();
                 cx.notify();
             }))
-            .child(div().child(column.label));
+            .child(div().child(column.label.to_string()));
         if sorted {
             cell = cell.child(
                 Icon::new(if descending {
@@ -1944,9 +2583,240 @@ fn table_header(
                 .text_color(theme.muted_foreground),
             );
         }
+        if process_page {
+            let divider = div()
+                .id(ElementId::Name(format!("divider-{}-{}", id, index).into()))
+                .absolute()
+                .right(px(-2.0))
+                .top(px(0.0))
+                .w(px(5.0))
+                .h_full()
+                .cursor_col_resize()
+                .hover(|this| this.bg(theme.accent.opacity(0.5)))
+                .on_drag(
+                    ColumnResizeDrag { id: resize_id, start_width: resize_width },
+                    |drag, _offset, _, cx| cx.new(|_| (*drag).clone()),
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if matches!(event, ClickEvent::Mouse(mouse) if mouse.down.click_count >= 2) {
+                        this.fit_one_column(&fit_id);
+                        cx.notify();
+                    }
+                }));
+            cell = cell.child(divider);
+        }
         row = row.child(cell);
     }
     row.into_any_element()
+}
+
+impl Shell {
+    fn fit_one_column(&mut self, id: &str) {
+        let page = MAIN_PAGES[self.page];
+        let columns = if self.page == 0 {
+            self.process_columns.visible_in_order()
+        } else {
+            page.columns.to_vec()
+        };
+        let data = (page.build)(self);
+        if let Some(section) = data.sections.first() {
+            self.process_columns.fit_column(id, &section.rows, &columns);
+        }
+        self.persist_layout();
+    }
+}
+
+#[derive(Clone)]
+struct ColumnDrag {
+    id: String,
+    label: String,
+}
+
+impl Render for ColumnDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(3.0))
+            .bg(cx.theme().colors.popover)
+            .border_1()
+            .border_color(cx.theme().colors.accent)
+            .text_size(px(12.0))
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone)]
+struct PaneDrag {
+    axis: PaneAxis,
+    start_pos: f32,
+    start_size: f32,
+}
+
+impl Render for PaneDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(4.0))
+            .h(px(4.0))
+            .bg(cx.theme().colors.accent)
+    }
+}
+
+#[derive(Clone)]
+struct ColumnResizeDrag {
+    id: String,
+    start_width: f32,
+}
+
+impl Render for ColumnResizeDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(2.0))
+            .h(px(22.0))
+            .bg(cx.theme().colors.accent)
+    }
+}
+
+#[derive(Clone)]
+struct ProcessColumnState {
+    order: Vec<String>,
+    visible: HashSet<String>,
+    widths: HashMap<String, f32>,
+}
+
+impl Default for ProcessColumnState {
+    fn default() -> Self {
+        Self {
+            order: PROCESS_COLUMN_CATALOG.iter().map(|column| column.id.to_string()).collect(),
+            visible: PROCESS_COLUMN_CATALOG
+                .iter()
+                .filter(|column| column.default_visible)
+                .map(|column| column.id.to_string())
+                .collect(),
+            widths: PROCESS_COLUMN_CATALOG
+                .iter()
+                .map(|column| (column.id.to_string(), column.width))
+                .collect(),
+        }
+    }
+}
+
+impl ProcessColumnState {
+    fn visible_in_order(&self) -> Vec<ColumnSpec> {
+        self.order
+            .iter()
+            .filter(|id| self.visible.contains(*id))
+            .filter_map(|id| column_def(id))
+            .map(|column| ColumnSpec {
+                id: column.id,
+                label: column.label,
+                width: self.widths.get(column.id).copied().unwrap_or(column.width),
+                right: column.right,
+            })
+            .collect()
+    }
+
+    fn fit_column(&mut self, id: &str, rows: &[UiRow], columns: &[ColumnSpec]) {
+        let Some(column) = columns.iter().find(|column| column.id == id) else {
+            return;
+        };
+        let Some(index) = column_index(id) else {
+            return;
+        };
+        let label_width = column.label.chars().count() as f32 * 7.2 + 22.0;
+        let content = rows
+            .iter()
+            .filter_map(|row| row.cells.get(index))
+            .map(|cell| cell.text.chars().count() as f32 * 7.0 + 18.0)
+            .fold(0.0f32, f32::max);
+        let width = label_width.max(content).clamp(46.0, 640.0);
+        self.widths.insert(id.to_string(), width);
+    }
+}
+
+impl Shell {
+    fn persist_layout(&self) {
+        let (sort, desc) = self.process.sort_state();
+        let collapsed = self
+            .process
+            .collapsed_keys()
+            .into_iter()
+            .map(|key| format!("{}:{}", key.pid, key.start))
+            .collect();
+        update_ui_settings(|settings| {
+            settings.process_columns = Some(self.process_columns.clone());
+            settings.tree_mode = self.tree_mode;
+            settings.collapsed = collapsed;
+            settings.process_sort = sort.clone();
+            settings.process_sort_desc = desc;
+            settings.peek_visible = self.peek_open;
+            settings.peek_height = self.peek_height;
+        });
+    }
+
+    fn move_column(&mut self, dragged: &str, target: &str, cx: &mut Context<Self>) {
+        if dragged == target {
+            return;
+        }
+        let Some(from) = self.process_columns.order.iter().position(|id| id == dragged) else {
+            return;
+        };
+        let Some(to) = self.process_columns.order.iter().position(|id| id == target) else {
+            return;
+        };
+        let item = self.process_columns.order.remove(from);
+        self.process_columns.order.insert(to, item);
+        self.persist_layout();
+        cx.notify();
+    }
+
+    fn toggle_column(&mut self, id: &str) {
+        if self.process_columns.visible.contains(id) {
+            let visible_count = self.process_columns.visible.len();
+            if visible_count > 1 {
+                self.process_columns.visible.remove(id);
+            }
+        } else {
+            self.process_columns.visible.insert(id.to_string());
+        }
+        self.persist_layout();
+    }
+
+    fn move_column_in_list(&mut self, id: &str, delta: isize) {
+        let Some(index) = self.process_columns.order.iter().position(|item| item == id) else {
+            return;
+        };
+        let next = (index as isize + delta)
+            .clamp(0, self.process_columns.order.len() as isize - 1) as usize;
+        if next != index {
+            let item = self.process_columns.order.remove(index);
+            self.process_columns.order.insert(next, item);
+            self.persist_layout();
+        }
+    }
+
+    fn fit_all(&mut self) {
+        let page = MAIN_PAGES[self.page];
+        let columns = if self.page == 0 {
+            self.process_columns.visible_in_order()
+        } else {
+            page.columns.to_vec()
+        };
+        let data = (page.build)(self);
+        if let Some(section) = data.sections.first() {
+            for column in &columns {
+                self.process_columns.fit_column(column.id, &section.rows, &columns);
+            }
+        }
+        self.persist_layout();
+    }
 }
 
 fn source_strip(sources: Vec<SourceStatus>, cx: &App) -> AnyElement {
@@ -1982,6 +2852,72 @@ fn source_strip(sources: Vec<SourceStatus>, cx: &App) -> AnyElement {
     strip.into_any_element()
 }
 
+const SERVICE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec { id: "label", label: "Label", width: 300.0, right: false },
+    ColumnSpec { id: "state", label: "State", width: 90.0, right: false },
+    ColumnSpec { id: "pid", label: "PID", width: 64.0, right: true },
+    ColumnSpec { id: "type", label: "Type", width: 100.0, right: false },
+    ColumnSpec { id: "domain", label: "Domain", width: 80.0, right: false },
+    ColumnSpec { id: "path", label: "Path", width: 390.0, right: false },
+    ColumnSpec { id: "description", label: "Description", width: 280.0, right: false },
+];
+
+const NETWORK_FLOW_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec { id: "process", label: "Process", width: 180.0, right: false },
+    ColumnSpec { id: "pid", label: "PID", width: 64.0, right: true },
+    ColumnSpec { id: "proto", label: "Proto", width: 60.0, right: false },
+    ColumnSpec { id: "local", label: "Local", width: 230.0, right: false },
+    ColumnSpec { id: "remote", label: "Remote", width: 230.0, right: false },
+    ColumnSpec { id: "state", label: "State", width: 110.0, right: false },
+    ColumnSpec { id: "rx", label: "RX", width: 100.0, right: true },
+    ColumnSpec { id: "tx", label: "TX", width: 100.0, right: true },
+];
+
+const NETWORK_INTERFACE_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec { id: "name", label: "Interface", width: 130.0, right: false },
+    ColumnSpec { id: "addresses", label: "Addresses", width: 320.0, right: false },
+    ColumnSpec { id: "state", label: "State", width: 80.0, right: false },
+    ColumnSpec { id: "rx", label: "RX", width: 120.0, right: true },
+    ColumnSpec { id: "tx", label: "TX", width: 120.0, right: true },
+    ColumnSpec { id: "rx-rate", label: "RX rate", width: 110.0, right: true },
+    ColumnSpec { id: "tx-rate", label: "TX rate", width: 110.0, right: true },
+];
+
+const MAIN_PAGES: &[PageSpec] = &[
+    PageSpec {
+        id: "processes",
+        label: "Processes",
+        columns: &[],
+        default_sort: 2,
+        build: build_process_page,
+    },
+    PageSpec {
+        id: "services",
+        label: "Services",
+        columns: SERVICE_COLUMNS,
+        default_sort: 0,
+        build: build_services_page,
+    },
+    PageSpec {
+        id: "network",
+        label: "Network",
+        columns: NETWORK_FLOW_COLUMNS,
+        default_sort: 0,
+        build: build_network_page,
+    },
+];
+
+fn default_rules() -> Vec<RuleState> {
+    vec![
+        RuleState { id: "new", label: "New process", tone: Tone::Success, enabled: true },
+        RuleState { id: "exited", label: "Exited process", tone: Tone::Danger, enabled: true },
+        RuleState { id: "suspended", label: "Suspended process", tone: Tone::Warning, enabled: true },
+        RuleState { id: "root", label: "Root-owned process", tone: Tone::Accent, enabled: true },
+        RuleState { id: "unsigned", label: "Unsigned process", tone: Tone::Danger, enabled: true },
+        RuleState { id: "helper-denied", label: "Helper unavailable", tone: Tone::Muted, enabled: true },
+    ]
+}
+
 struct VisibleRow {
     record: usize,
     depth: usize,
@@ -1994,8 +2930,9 @@ pub struct ProcessTableDelegate {
     filter_lower: String,
     visible: Vec<VisibleRow>,
     collapsed: HashSet<ProcessKey>,
-    sort: String,
+    sort: Option<String>,
     sort_desc: bool,
+    tree_mode: bool,
     caps: Arc<CapabilitySet>,
 }
 
@@ -2007,8 +2944,9 @@ impl ProcessTableDelegate {
             filter_lower: String::new(),
             visible: Vec::new(),
             collapsed: HashSet::new(),
-            sort: "cpu".to_string(),
+            sort: Some("cpu".to_string()),
             sort_desc: true,
+            tree_mode: true,
             caps,
         };
         delegate.rebuild();
@@ -2026,8 +2964,73 @@ impl ProcessTableDelegate {
     }
 
     pub fn set_sort(&mut self, id: &str, descending: bool) {
-        self.sort = id.to_string();
+        self.sort = Some(id.to_string());
         self.sort_desc = descending;
+        self.rebuild();
+    }
+
+    /// Tri-state header sort: ascending -> descending -> none (tree order),
+    /// matching System Informer's header behavior.
+    pub fn cycle_sort(&mut self, id: &str) -> (Option<String>, bool) {
+        if self.sort.as_deref() == Some(id) {
+            if self.sort_desc {
+                self.sort = None;
+                self.sort_desc = false;
+            } else {
+                self.sort_desc = true;
+            }
+        } else {
+            self.sort = Some(id.to_string());
+            self.sort_desc = false;
+        }
+        self.rebuild();
+        (self.sort.clone(), self.sort_desc)
+    }
+
+    pub fn restore_sort(&mut self, id: Option<String>, descending: bool) {
+        self.sort = id;
+        self.sort_desc = descending;
+        self.rebuild();
+    }
+
+    pub fn sort_state(&self) -> (Option<String>, bool) {
+        (self.sort.clone(), self.sort_desc)
+    }
+
+    pub fn set_tree_mode(&mut self, tree: bool) {
+        self.tree_mode = tree;
+        self.rebuild();
+    }
+
+    pub fn tree_mode(&self) -> bool {
+        self.tree_mode
+    }
+
+    pub fn collapsed_keys(&self) -> Vec<ProcessKey> {
+        self.collapsed.iter().copied().collect()
+    }
+
+    pub fn set_collapsed(&mut self, keys: HashSet<ProcessKey>) {
+        self.collapsed = keys;
+        let live: HashSet<ProcessKey> = self.table.rows.iter().map(|row| row.key).collect();
+        self.collapsed.retain(|key| live.contains(key));
+        self.rebuild();
+    }
+
+    pub fn expand_all(&mut self) {
+        self.collapsed.clear();
+        self.rebuild();
+    }
+
+    pub fn collapse_all(&mut self) {
+        let parents: Vec<ProcessKey> = self
+            .table
+            .rows
+            .iter()
+            .filter(|row| self.table.rows.iter().any(|child| child.ppid == row.key.pid))
+            .map(|row| row.key)
+            .collect();
+        self.collapsed = parents.into_iter().collect();
         self.rebuild();
     }
 
@@ -2089,31 +3092,83 @@ impl ProcessTableDelegate {
     fn compare(&self, left: usize, right: usize) -> std::cmp::Ordering {
         let left = &self.table.rows[left];
         let right = &self.table.rows[right];
-        let order = match self.sort.as_str() {
-            "name" => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
-            "pid" => left.key.pid.cmp(&right.key.pid),
-            "cpu" => left.cpu_percent.total_cmp(&right.cpu_percent),
-            "memory" => left.memory_bytes.cmp(&right.memory_bytes),
-            "disk-read" => left.disk_read_bps.total_cmp(&right.disk_read_bps),
-            "disk-write" => left.disk_write_bps.total_cmp(&right.disk_write_bps),
-            "network" => network_total(left).total_cmp(&network_total(right)),
-            "handles" => {
+        let order = match self.sort.as_deref() {
+            None => left.key.pid.cmp(&right.key.pid),
+            Some("name") => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+            Some("pid") => left.key.pid.cmp(&right.key.pid),
+            Some("ppid") => left.ppid.cmp(&right.ppid),
+            Some("pgid") => left.pgid.cmp(&right.pgid),
+            Some("session") => left.session.cmp(&right.session),
+            Some("tty") => field_text(&left.tty).cmp(&field_text(&right.tty)),
+            Some("gid") => left.gid.cmp(&right.gid),
+            Some("uid") => left.uid.cmp(&right.uid),
+            Some("cpu") => left.cpu_percent.total_cmp(&right.cpu_percent),
+            Some("cpu-time") => left.cpu_time_ns.cmp(&right.cpu_time_ns),
+            Some("user-time") => left.user_time_ns.cmp(&right.user_time_ns),
+            Some("system-time") => left.system_time_ns.cmp(&right.system_time_ns),
+            Some("start") => left.start_time_secs.cmp(&right.start_time_secs),
+            Some("elapsed") => right.start_time_secs.cmp(&left.start_time_secs),
+            Some("cmdline") => left.command_line().to_lowercase().cmp(&right.command_line().to_lowercase()),
+            Some("exe") => field_text(&left.exe).cmp(&field_text(&right.exe)),
+            Some("cwd") => field_text(&left.cwd).cmp(&field_text(&right.cwd)),
+            Some("bundle") => field_text(&left.bundle_id).cmp(&field_text(&right.bundle_id)),
+            Some("launchd") => field_text(&left.launchd_label).cmp(&field_text(&right.launchd_label)),
+            Some("systemd") => field_text(&left.systemd_unit).cmp(&field_text(&right.systemd_unit)),
+            Some("arch") => match (&left.arch, &right.arch) {
+                (FieldState::Value(a), FieldState::Value(b)) => a.label.cmp(&b.label),
+                _ => field_state_rank(&left.arch).cmp(&field_state_rank(&right.arch)),
+            },
+            Some("translated") => {
+                let left = matches!(&left.arch, FieldState::Value(arch) if arch.translated);
+                let right = matches!(&right.arch, FieldState::Value(arch) if arch.translated);
+                left.cmp(&right)
+            }
+            Some("team") => signature_team(left).cmp(&signature_team(right)),
+            Some("cdhash") => signature_cdhash(left).cmp(&signature_cdhash(right)),
+            Some("priority") => field_num(&left.priority).total_cmp(&field_num(&right.priority)),
+            Some("nice") => field_num(&left.nice).total_cmp(&field_num(&right.nice)),
+            Some("qos") => field_text(&left.qos).cmp(&field_text(&right.qos)),
+            Some("virtual") => field_num_u64(&left.virtual_bytes).cmp(&field_num_u64(&right.virtual_bytes)),
+            Some("private") => field_num_u64(&left.private_bytes).cmp(&field_num_u64(&right.private_bytes)),
+            Some("compressed") => field_num_u64(&left.compressed_bytes).cmp(&field_num_u64(&right.compressed_bytes)),
+            Some("swap") => field_num_u64(&left.swap_bytes).cmp(&field_num_u64(&right.swap_bytes)),
+            Some("faults") => field_num_u64(&left.faults).cmp(&field_num_u64(&right.faults)),
+            Some("pageins") => field_num_u64(&left.pageins).cmp(&field_num_u64(&right.pageins)),
+            Some("wakeups") => field_num_u64(&left.wakeups).cmp(&field_num_u64(&right.wakeups)),
+            Some("io-read") => left.io_read_bytes.cmp(&right.io_read_bytes),
+            Some("io-write") => left.io_write_bytes.cmp(&right.io_write_bytes),
+            Some("net-rx") => field_num_f32(&left.net_rx_bps).total_cmp(&field_num_f32(&right.net_rx_bps)),
+            Some("net-tx") => field_num_f32(&left.net_tx_bps).total_cmp(&field_num_f32(&right.net_tx_bps)),
+            Some("connections") => field_num(&left.connections).total_cmp(&field_num(&right.connections)),
+            Some("energy") => field_num_u64(&left.energy_nj).cmp(&field_num_u64(&right.energy_nj)),
+            Some("cgroup") => field_text(&left.cgroup).cmp(&field_text(&right.cgroup)),
+            Some("container") => field_text(&left.container).cmp(&field_text(&right.container)),
+            Some("ports") => field_num(&left.ports).total_cmp(&field_num(&right.ports)),
+            Some("memory") => left.memory_bytes.cmp(&right.memory_bytes),
+            Some("disk-read") => left.disk_read_bps.total_cmp(&right.disk_read_bps),
+            Some("disk-write") => left.disk_write_bps.total_cmp(&right.disk_write_bps),
+            Some("network") => network_total(left).total_cmp(&network_total(right)),
+            Some("handles") => {
                 let left = left.handles.value().copied().unwrap_or(0);
                 let right = right.handles.value().copied().unwrap_or(0);
                 left.cmp(&right)
             }
-            "gpu" => {
-                let left = left.gpu_percent.value().copied().unwrap_or(0.0);
-                let right = right.gpu_percent.value().copied().unwrap_or(0.0);
+            Some("gpu") => {
+                let left = field_num_f32(&left.gpu_percent);
+                let right = field_num_f32(&right.gpu_percent);
                 left.total_cmp(&right)
             }
-            "threads" => left.threads.cmp(&right.threads),
-            "user" => left.user.to_lowercase().cmp(&right.user.to_lowercase()),
-            "state" => left.state.label().cmp(right.state.label()),
-            "signature" => signature_sort(left).cmp(&signature_sort(right)),
+            Some("threads") => left.threads.cmp(&right.threads),
+            Some("user") => left.user.to_lowercase().cmp(&right.user.to_lowercase()),
+            Some("state") => left.state.label().cmp(right.state.label()),
+            Some("signature") => signature_sort(left).cmp(&signature_sort(right)),
             _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
         };
-        if self.sort_desc { order.reverse() } else { order }
+        if self.sort.is_some() && self.sort_desc {
+            order.reverse()
+        } else {
+            order
+        }
     }
 
     pub fn visible_len(&self) -> usize {
@@ -2122,6 +3177,21 @@ impl ProcessTableDelegate {
 
     fn rebuild(&mut self) {
         let rows = &self.table.rows;
+        if !self.tree_mode {
+            let mut indices: Vec<usize> = (0..rows.len())
+                .filter(|index| self.matches_filter(&rows[*index]))
+                .collect();
+            indices.sort_by(|left, right| self.compare(*left, *right));
+            self.visible = indices
+                .into_iter()
+                .map(|record| VisibleRow {
+                    record,
+                    depth: 0,
+                    has_children: false,
+                })
+                .collect();
+            return;
+        }
         let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             by_pid.insert(row.key.pid, index);
@@ -2138,18 +3208,39 @@ impl ProcessTableDelegate {
                 None => roots.push(index),
             }
         }
+        // Keep ancestors of matching rows so a filter never hides the path to
+        // a match; System Informer expands the tree when a filter is applied.
+        let mut keep: HashSet<usize> = HashSet::new();
+        if self.filter_lower.is_empty() {
+            keep.extend(0..rows.len());
+        } else {
+            for index in 0..rows.len() {
+                if self.matches_filter(&rows[index]) {
+                    keep.insert(index);
+                    let mut parent = by_pid.get(&rows[index].ppid).copied();
+                    let mut guard = 0;
+                    while let Some(index) = parent {
+                        if !keep.insert(index) || guard > rows.len() {
+                            break;
+                        }
+                        parent = by_pid.get(&rows[index].ppid).copied();
+                        guard += 1;
+                    }
+                }
+            }
+        }
         for values in children.values_mut() {
+            values.retain(|index| keep.contains(index));
             values.sort_by(|left, right| self.compare(*left, *right));
         }
+        roots.retain(|index| keep.contains(index));
         roots.sort_by(|left, right| self.compare(*left, *right));
 
         let mut visible = Vec::new();
-        let mut stack: Vec<(usize, usize)> = roots.iter().rev().copied().map(|index| (index, 0)).collect();
+        let mut stack: Vec<(usize, usize)> =
+            roots.iter().rev().copied().map(|index| (index, 0)).collect();
         while let Some((index, depth)) = stack.pop() {
             let row = &rows[index];
-            if !self.matches_filter(row) {
-                continue;
-            }
             let child_count = children.get(&index).map_or(0, Vec::len);
             visible.push(VisibleRow {
                 record: index,
@@ -2164,6 +3255,46 @@ impl ProcessTableDelegate {
             }
         }
         self.visible = visible;
+    }
+}
+
+fn field_text<T: std::fmt::Display>(value: &FieldState<T>) -> String {
+    match value {
+        FieldState::Value(value) => value.to_string().to_lowercase(),
+        FieldState::Unavailable(_) => String::new(),
+    }
+}
+
+fn field_num<T: Copy + Into<f64>>(value: &FieldState<T>) -> f64 {
+    value.value().copied().map(Into::into).unwrap_or(f64::NEG_INFINITY)
+}
+
+fn field_num_u64(value: &FieldState<u64>) -> u64 {
+    value.value().copied().unwrap_or(0)
+}
+
+fn field_num_f32(value: &FieldState<f32>) -> f32 {
+    value.value().copied().unwrap_or(0.0)
+}
+
+fn field_state_rank<T>(value: &FieldState<T>) -> u8 {
+    match value {
+        FieldState::Value(_) => 0,
+        FieldState::Unavailable(_) => 1,
+    }
+}
+
+fn signature_team(record: &ProcessRecord) -> String {
+    match &record.signature {
+        FieldState::Value(info) => info.team.clone().unwrap_or_default(),
+        FieldState::Unavailable(_) => String::new(),
+    }
+}
+
+fn signature_cdhash(record: &ProcessRecord) -> String {
+    match &record.signature {
+        FieldState::Value(info) => info.cdhash.clone().unwrap_or_default(),
+        FieldState::Unavailable(_) => String::new(),
     }
 }
 
@@ -2236,22 +3367,107 @@ impl Shell {
         menu.into_any_element()
     }
 
-    fn spark_tooltip(&mut self, hover: SparkHover, _cx: &mut Context<Self>) -> AnyElement {
-        let theme = _cx.theme().colors;
+    fn smart_tooltip(
+        text: String,
+        x: f32,
+        y: f32,
+        window_bounds: (f32, f32),
+        theme: ThemeColor,
+    ) -> AnyElement {
+        let (window_w, window_h) = window_bounds;
+        let chars = text.chars().count().max(1) as f32;
+        let width = (chars * 6.6 + 18.0).clamp(80.0, 380.0);
+        let lines = text.lines().count().max(1) as f32;
+        let height = lines * 16.0 + 12.0;
+        let gap = 12.0;
+        let margin = 8.0;
+        let mut left = x + gap;
+        if left + width > window_w - margin {
+            left = (x - width - gap).max(margin);
+        }
+        left = left.clamp(margin, (window_w - width - margin).max(margin));
+        let mut top = y + gap;
+        if top + height > window_h - margin {
+            top = (y - height - gap).max(margin);
+        }
+        top = top.clamp(margin, (window_h - height - margin).max(margin));
         div()
             .absolute()
-            .left(px(hover.x + 10.0))
-            .top(px(hover.y + 12.0))
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
             .px_2()
             .py_1()
             .bg(theme.popover)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.accent.opacity(0.5))
             .rounded(px(4.0))
-            .text_size(px(12.0))
-            .child(format!("{}s ago · {:.1}%", hover.age, hover.value))
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(theme.foreground)
             .occlude()
+            .child(text)
             .into_any_element()
+    }
+
+    fn confirm_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().colors;
+        let Some(state) = self.confirm.clone() else {
+            return div().into_any_element();
+        };
+        let action = state.action;
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.foreground)
+                    .child(state.message.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("confirm-cancel")
+                            .label("Cancel")
+                            .compact()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm = None;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-apply")
+                            .label("Terminate")
+                            .compact()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let action = action.clone();
+                                this.confirm = None;
+                                match action {
+                                    ConfirmAction::Kill(target) => {
+                                        action_kill_confirmed(this, &target, cx);
+                                    }
+                                }
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        modal_panel(
+            &state.title,
+            content.into_any_element(),
+            cx,
+            |this| this.confirm = None,
+            Some(430.0),
+            false,
+            self.focus_handle.clone(),
+        )
     }
 
     fn rules_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2293,8 +3509,467 @@ impl Shell {
             list.into_any_element(),
             cx,
             |this| this.rules_open = false,
-            None,
+            Some(720.0),
+            true,
+            self.focus_handle.clone(),
         )
+    }
+
+    fn peek_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().colors;
+        let height = self.peek_height;
+        let key = self
+            .active_target()
+            .and_then(|target| target.process);
+        let record = key.and_then(|key| self.stores.processes.load_full().find(key).cloned());
+        let splitter = div()
+            .id("peek-splitter")
+            .w_full()
+            .h(px(5.0))
+            .flex_shrink_0()
+            .bg(theme.border)
+            .hover(|this| this.bg(theme.accent.opacity(0.6)))
+            .cursor_row_resize()
+            .on_drag(
+                PaneDrag {
+                    axis: PaneAxis::Vertical,
+                    start_pos: 0.0,
+                    start_size: height,
+                },
+                |drag, _offset, _, cx| cx.new(|_| drag.clone()),
+            );
+        let content = if let Some(record) = record {
+            let field = |label: &str, value: String| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .min_h(px(18.0))
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .child(value),
+                    )
+            };
+            div()
+                .h(px(height))
+                .flex_shrink_0()
+                .w_full()
+                .overflow_hidden()
+                .bg(theme.table_even)
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_row()
+                .gap_6()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .child(format!(
+                                    "{}  ·  PID {}",
+                                    record.name, record.key.pid
+                                )),
+                        )
+                        .child(field("User", format!("{} (uid {})", record.user, record.uid)))
+                        .child(field("State", record.state.label().to_string()))
+                        .child(field("CPU", record.cpu_label()))
+                        .child(field("Resident", format_bytes(record.memory_bytes)))
+                        .child(field(
+                            "Threads / FDs",
+                            format!(
+                                "{} · {}",
+                                record.threads,
+                                field_or_dash(&record.handles)
+                            ),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(field("Executable", field_or_dash(&record.exe)))
+                        .child(field("Arguments", record.command_line()))
+                        .child(field("Working dir", field_or_dash(&record.cwd)))
+                        .child(field(
+                            "Unit / cgroup",
+                            match (&record.systemd_unit, &record.launchd_label) {
+                                (FieldState::Value(unit), _) => unit.clone(),
+                                (_, FieldState::Value(label)) => label.clone(),
+                                _ => field_or_reason(&record.cgroup),
+                            },
+                        ))
+                        .child(field("Signature", signature_label(&record))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .h(px(height))
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .px_3()
+                .text_size(px(11.0))
+                .text_color(theme.muted_foreground)
+                .child("Select a process to inspect it here. Drag the splitter to resize.")
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .child(splitter)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn toggle_tree_mode(&mut self, cx: &mut Context<Self>) {
+        self.tree_mode = !self.tree_mode;
+        self.process.set_tree_mode(self.tree_mode);
+        self.persist_layout();
+        cx.notify();
+    }
+
+    fn expand_all(&mut self, cx: &mut Context<Self>) {
+        self.process.expand_all();
+        self.persist_layout();
+        cx.notify();
+    }
+
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.process.collapse_all();
+        self.persist_layout();
+        cx.notify();
+    }
+
+    fn view_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().colors;
+        let entries: Vec<(&str, String, fn(&mut Shell, &mut Context<Shell>))> = vec![
+            (
+                "view-tree",
+                if self.tree_mode { "Use flat list".to_string() } else { "Use tree".to_string() },
+                |this, cx| this.toggle_tree_mode(cx),
+            ),
+            (
+                "view-peek",
+                if self.peek_open { "Hide details peek".to_string() } else { "Show details peek".to_string() },
+                |this, cx| {
+                    this.peek_open = !this.peek_open;
+                    this.persist_layout();
+                    cx.notify();
+                },
+            ),
+            ("view-expand", "Expand all".to_string(), |this, cx| this.expand_all(cx)),
+            ("view-collapse", "Collapse all".to_string(), |this, cx| this.collapse_all(cx)),
+            (
+                "view-columns",
+                "Choose columns…".to_string(),
+                |this, cx| {
+                    this.columns_open = true;
+                    this.view_menu_open = false;
+                    cx.notify();
+                },
+            ),
+            (
+                "view-fit",
+                "Size all columns to fit".to_string(),
+                |this, cx| {
+                    this.fit_all();
+                    this.view_menu_open = false;
+                    cx.notify();
+                },
+            ),
+        ];
+        let mut menu = div()
+            .id("view-menu")
+            .absolute()
+            .left(px(8.0))
+            .top(px(62.0))
+            .w(px(230.0))
+            .flex()
+            .flex_col()
+            .py_1()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(5.0))
+            .shadow_md()
+            .text_size(px(12.0))
+            .occlude();
+        for (id, label, handler) in entries {
+            menu = menu.child(
+                div()
+                    .id(ElementId::Name(id.into()))
+                    .h(px(26.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .hover(|this| this.bg(theme.accent.opacity(0.22)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        (handler)(this, cx);
+                    })),
+            );
+        }
+        menu.into_any_element()
+    }
+
+    fn columns_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().colors;
+        let query = self.column_search.read(cx).value().to_lowercase();
+        let visible_ids: Vec<String> = self
+            .process_columns
+            .order
+            .iter()
+            .filter(|id| self.process_columns.visible.contains(*id))
+            .cloned()
+            .collect();
+        let mut visible_list = div()
+            .id("visible-columns")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(360.0))
+            .overflow_y_scroll();
+        for (position, id) in visible_ids.iter().enumerate() {
+            let Some(def) = column_def(id) else {
+                continue;
+            };
+            let id_click = id.clone();
+            let id_up = id.clone();
+            let id_down = id.clone();
+            let id_hide = id.clone();
+            let up_disabled = position == 0;
+            let down_disabled = position + 1 >= visible_ids.len();
+            visible_list = visible_list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(24.0))
+                    .px_1()
+                    .rounded(px(3.0))
+                    .bg(theme.table_even)
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{}  ·  {}", def.label, def.group)),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("col-up-{}", id_click).into()))
+                            .label("↑")
+                            .compact()
+                            .ghost()
+
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !up_disabled {
+                                    this.move_column_in_list(&id_up, -1);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("col-down-{}", id_click).into()))
+                            .label("↓")
+                            .compact()
+                            .ghost()
+
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !down_disabled {
+                                    this.move_column_in_list(&id_down, 1);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("col-hide-{}", id_click).into()))
+                            .label("Hide")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_column(&id_hide);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        let mut available = div()
+            .id("available-columns")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(360.0))
+            .overflow_y_scroll();
+        for column in PROCESS_COLUMN_CATALOG {
+            if self.process_columns.visible.contains(column.id) {
+                continue;
+            }
+            let haystack = format!("{} {}", column.label, column.group).to_lowercase();
+            if !query.is_empty() && !haystack.contains(&query) {
+                continue;
+            }
+            let id = column.id.to_string();
+            available = available.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(24.0))
+                    .px_1()
+                    .rounded(px(3.0))
+                    .hover(|this| this.bg(theme.table_even))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{}  ·  {}", column.label, column.group)),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("col-show-{}", id).into()))
+                            .label("Show")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_column(&id);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        let reset = Button::new("col-reset")
+            .label("Reset to defaults")
+            .compact()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.process_columns = ProcessColumnState::default();
+                this.persist_layout();
+                cx.notify();
+            }));
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(Input::new(&self.column_search).small().flex_1())
+                    .child(reset),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section_label("Visible (top to bottom)", theme))
+                            .child(visible_list),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section_label("Available", theme))
+                            .child(available),
+                    ),
+            );
+        modal_panel(
+            "Choose columns",
+            content.into_any_element(),
+            cx,
+            |this| this.columns_open = false,
+            Some(760.0),
+            true,
+            self.focus_handle.clone(),
+        )
+    }
+
+    fn apply_tray_items(&mut self, cx: &mut Context<Self>) {
+        let items = self.tray_items.clone();
+        update_ui_settings(|settings| settings.tray_items = items.clone());
+        match TrayHandle::install(&items) {
+            Some((tray, receiver)) => {
+                self.tray = Some(tray);
+                self.tray_rx = Some(receiver);
+            }
+            None => {
+                self.tray = None;
+                self.tray_rx = None;
+                self.set_notice("Tray backend unavailable or no items enabled", Tone::Warning, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_tray_metric(&mut self, metric: TrayMetric, cx: &mut Context<Self>) {
+        if let Some(index) = self.tray_items.iter().position(|item| item.metric == metric) {
+            self.tray_items.remove(index);
+        } else {
+            self.tray_items
+                .push(TrayItemConfig::new(metric, TrayDisplayMode::Both));
+        }
+        self.apply_tray_items(cx);
+    }
+
+    fn cycle_tray_mode(&mut self, metric: TrayMetric, cx: &mut Context<Self>) {
+        let Some(item) = self.tray_items.iter_mut().find(|item| item.metric == metric) else {
+            return;
+        };
+        item.mode = match item.mode {
+            TrayDisplayMode::Graph => TrayDisplayMode::Text,
+            TrayDisplayMode::Text => TrayDisplayMode::Both,
+            TrayDisplayMode::Both => TrayDisplayMode::Graph,
+            _ => TrayDisplayMode::Both,
+        };
+        self.apply_tray_items(cx);
+    }
+
+    fn move_tray_metric(&mut self, metric: TrayMetric, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.tray_items.iter().position(|item| item.metric == metric) else {
+            return;
+        };
+        let next = (index as isize + delta).clamp(0, self.tray_items.len() as isize - 1) as usize;
+        if next != index {
+            let item = self.tray_items.remove(index);
+            self.tray_items.insert(next, item);
+            self.apply_tray_items(cx);
+        }
     }
 
     fn settings_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2313,52 +3988,83 @@ impl Shell {
             );
         }
         content = content.child(appearance_row);
-        content = content.child(section_label("Tray", theme));
+        content = content.child(section_label("Tray items", theme));
         content = content.child(
             div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .child(
-                    Button::new("tray-graph")
-                        .label("Graph")
-                        .compact()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tray_display = TrayDisplayMode::Graph;
-                            update_ui_settings(|settings| {
-                                settings.appearance = this.appearance;
-                                settings.tray_display = this.tray_display;
-                            });
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("tray-text")
-                        .label("Text")
-                        .compact()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tray_display = TrayDisplayMode::Text;
-                            update_ui_settings(|settings| {
-                                settings.appearance = this.appearance;
-                                settings.tray_display = this.tray_display;
-                            });
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("tray-both")
-                        .label("Graph and text")
-                        .compact()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tray_display = TrayDisplayMode::Both;
-                            update_ui_settings(|settings| {
-                                settings.appearance = this.appearance;
-                                settings.tray_display = this.tray_display;
-                            });
-                            cx.notify();
-                        })),
-                ),
+                .text_size(px(11.0))
+                .text_color(theme.muted_foreground)
+                .child("Each enabled metric owns its own status item; order is the menu-bar order."),
         );
+        let mut tray_list = div()
+            .id("tray-item-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(230.0))
+            .overflow_y_scroll();
+        for metric in TrayMetric::ALL {
+            let position = self
+                .tray_items
+                .iter()
+                .position(|item| item.metric == metric);
+            let enabled = position.is_some();
+            let mode = position.map(|index| self.tray_items[index].mode);
+            let metric_id = metric;
+            let mode_label = mode.map(TrayDisplayMode::label).unwrap_or("Off");
+            tray_list = tray_list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(26.0))
+                    .child(div().w(px(78.0)).child(metric.label()))
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("tray-toggle-{}", metric.key()).into(),
+                        ))
+                        .label(if enabled { "On" } else { "Off" })
+                        .compact()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_tray_metric(metric_id, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("tray-mode-{}", metric.key()).into(),
+                        ))
+                        .label(mode_label)
+                        .compact()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if enabled {
+                                this.cycle_tray_mode(metric_id, cx);
+                            }
+                        })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("tray-up-{}", metric.key()).into(),
+                        ))
+                        .label("↑")
+                        .compact()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_tray_metric(metric_id, -1, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("tray-down-{}", metric.key()).into(),
+                        ))
+                        .label("↓")
+                        .compact()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_tray_metric(metric_id, 1, cx);
+                        })),
+                    ),
+            );
+        }
+        content = content.child(tray_list);
         content = content.child(section_label("Capabilities", theme));
         let caps = self.stores.caps.load_full();
         content = content.child(
@@ -2382,7 +4088,9 @@ impl Shell {
             content.into_any_element(),
             cx,
             |this| this.settings_open = false,
-            None,
+            Some(620.0),
+            true,
+            self.focus_handle.clone(),
         )
     }
 
@@ -2429,6 +4137,8 @@ impl Shell {
             cx,
             |this| this.run_open = false,
             None,
+            true,
+            self.focus_handle.clone(),
         )
     }
 }
@@ -2448,21 +4158,36 @@ fn modal_panel(
     cx: &mut Context<Shell>,
     close: fn(&mut Shell),
     width: Option<f32>,
+    dismissible: bool,
+    focus: FocusHandle,
 ) -> AnyElement {
     let theme = cx.theme().colors;
     let close = close;
     div()
+        .id("modal-backdrop")
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
         .bg(gpui_kit::rgb(0x000000).opacity(0.45))
-        .occlude()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if dismissible {
+                close(this);
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }
+        }))
+        .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "tab" {
+                cx.stop_propagation();
+            }
+        }))
         .child(
             div()
+                .id("modal-card")
                 .w(px(width.unwrap_or(560.0)))
-                .max_h(px(620.0))
+                .max_h(px(640.0))
                 .flex()
                 .flex_col()
                 .bg(theme.background)
@@ -2470,6 +4195,8 @@ fn modal_panel(
                 .border_color(theme.border)
                 .rounded(px(6.0))
                 .shadow_lg()
+                .track_focus(&focus)
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .child(
                     div()
                         .h(px(36.0))
@@ -2481,17 +4208,53 @@ fn modal_panel(
                         .text_size(px(12.0))
                         .child(title.to_string())
                         .child(div().flex_1())
+                        .when(dismissible, |this| {
+                            this.child(
+                                div()
+                                    .id("modal-close")
+                                    .p_1()
+                                    .rounded(px(3.0))
+                                    .hover(|this| this.bg(theme.accent.opacity(0.25)))
+                                    .child(Icon::new(IconName::X))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        close(this);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("modal-content")
+                        .p_3()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .child(content),
+                )
+                .child(
+                    div()
+                        .h(px(44.0))
+                        .px_3()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(theme.border)
                         .child(
-                            div()
-                                .id("modal-close")
-                                .child(Icon::new(IconName::X))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new("modal-cancel")
+                                .label(if dismissible { "Close" } else { "Cancel" })
+                                .compact()
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     close(this);
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),
                         ),
-                )
-                .child(div().p_3().flex_1().overflow_hidden().child(content)),
+                ),
         )
         .into_any_element()
 }
@@ -2532,6 +4295,29 @@ fn action_details_or_select(this: &mut Shell, target: &RowTarget, cx: &mut Conte
 }
 
 fn action_kill(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
+    let Some(key) = target.process else {
+        this.set_notice("No process is associated with this row", Tone::Muted, cx);
+        return;
+    };
+    let name = this
+        .stores
+        .processes
+        .load_full()
+        .find(key)
+        .map(|record| record.name.clone())
+        .unwrap_or_else(|| format!("PID {}", key.pid));
+    this.confirm = Some(ConfirmState {
+        title: "Terminate process".to_string(),
+        message: format!(
+            "Terminate {name} (PID {})? Unsaved work in that process will be lost.",
+            key.pid
+        ),
+        action: ConfirmAction::Kill(target.clone()),
+    });
+    cx.notify();
+}
+
+fn action_kill_confirmed(this: &mut Shell, target: &RowTarget, cx: &mut Context<Shell>) {
     apply_process_action(this, target, ACTION_KILL, None, cx);
 }
 
@@ -2663,6 +4449,48 @@ struct ChartSeries {
     color: Hsla,
 }
 
+#[derive(Clone, Copy)]
+struct ChartPalette {
+    kernel: Hsla,
+    user: Hsla,
+    memory: Hsla,
+    io_read: Hsla,
+    io_write: Hsla,
+    gpu: Hsla,
+    net_rx: Hsla,
+    net_tx: Hsla,
+}
+
+fn chart_color(hex: u32) -> Hsla {
+    gpui_kit::rgb(hex).into()
+}
+
+fn chart_palette(dark: bool) -> ChartPalette {
+    if dark {
+        ChartPalette {
+            kernel: chart_color(0x4ade80),
+            user: chart_color(0xf87171),
+            memory: chart_color(0x60a5fa),
+            io_read: chart_color(0xfbbf24),
+            io_write: chart_color(0xfb7185),
+            gpu: chart_color(0xc084fc),
+            net_rx: chart_color(0x2dd4bf),
+            net_tx: chart_color(0xa78bfa),
+        }
+    } else {
+        ChartPalette {
+            kernel: chart_color(0x0b7a3b),
+            user: chart_color(0xb42318),
+            memory: chart_color(0x0b5cad),
+            io_read: chart_color(0x9a5b00),
+            io_write: chart_color(0xb42318),
+            gpu: chart_color(0x6d28d9),
+            net_rx: chart_color(0x0f766e),
+            net_tx: chart_color(0x6d28d9),
+        }
+    }
+}
+
 fn slice_last(values: &[f32], seconds: u64) -> Vec<f32> {
     let count = (seconds as usize).min(values.len());
     values[values.len().saturating_sub(count)..].to_vec()
@@ -2677,6 +4505,22 @@ fn chart_element<T: ChartHost + 'static>(
     percent: bool,
     suffix: &'static str,
     stacked: bool,
+) -> AnyElement {
+    chart_element_sized(host, cx, id, title, series, percent, suffix, stacked, 168.0, true, true)
+}
+
+fn chart_element_sized<T: ChartHost + 'static>(
+    host: &mut T,
+    cx: &mut Context<T>,
+    id: &str,
+    title: &str,
+    series: Vec<ChartSeries>,
+    percent: bool,
+    suffix: &'static str,
+    stacked: bool,
+    height: f32,
+    show_axes: bool,
+    show_header: bool,
 ) -> AnyElement {
     let theme = cx.theme().colors;
     let id = id.to_string();
@@ -2746,9 +4590,10 @@ fn chart_element<T: ChartHost + 'static>(
                 max,
                 grid,
                 stacked,
+                show_axes,
             )
         },
-        move |_, (bounds, series, hidden, origin, hover, max, grid, stacked), window, _cx| {
+        move |_, (bounds, series, hidden, origin, hover, max, grid, stacked, show_axes), window, _cx| {
             origin.set((
                 bounds.origin.x.as_f32(),
                 bounds.origin.y.as_f32(),
@@ -2759,7 +4604,7 @@ fn chart_element<T: ChartHost + 'static>(
             let top = bounds.origin.y.as_f32();
             let width = bounds.size.width.as_f32().max(1.0);
             let height = bounds.size.height.as_f32().max(1.0);
-            for step in 0..=4 {
+            for step in if show_axes { 0..=4 } else { 1..=0 } {
                 let y = top + height * step as f32 / 4.0;
                 let mut path = PathBuilder::stroke(px(1.0));
                 path.move_to(point(px(left), px(y)));
@@ -2837,6 +4682,7 @@ fn chart_element<T: ChartHost + 'static>(
         .flex_row()
         .items_center()
         .gap_2()
+        .when(!show_header, |this| this.h(px(0.0)).overflow_hidden())
         .child(
             div()
                 .text_size(px(12.0))
@@ -2844,7 +4690,7 @@ fn chart_element<T: ChartHost + 'static>(
                 .child(title.to_string()),
         )
         .child(div().flex_1());
-    for (index, series) in series.iter().enumerate() {
+    for (index, series) in series.iter().enumerate().filter(|_| show_header) {
         let id_for_toggle = id.clone();
         let series_name = series.name.clone();
         let color = series.color;
@@ -2884,53 +4730,61 @@ fn chart_element<T: ChartHost + 'static>(
 
     let mut element = div()
         .flex_1()
+        .flex_shrink_0()
         .min_w(px(240.0))
-        .h(px(168.0))
-        .p_2()
-        .border_1()
-        .border_color(theme.border)
+        .h(px(height))
+        .min_h(px(height))
+        .max_h(px(height))
+        .overflow_hidden()
+        .when(show_header, |this| this.p_2().border_1().border_color(theme.border))
+        .when(!show_header, |this| this.p_0().border_0())
         .flex()
         .flex_col()
         .gap_1()
-        .child(header)
+        .when(show_header, |this| this.child(header))
         .child(
             div()
                 .relative()
                 .flex_1()
                 .child(canvas.size_full())
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(2.0))
-                        .top(px(0.0))
-                        .text_size(px(8.0))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{max:.0}{suffix}")),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(2.0))
-                        .bottom(px(0.0))
-                        .text_size(px(8.0))
-                        .text_color(theme.muted_foreground)
-                        .child("0"),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(2.0))
-                        .bottom(px(0.0))
-                        .text_size(px(8.0))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("-{range}s")),
-                )
-                .when_some(tooltip, |this, text| {
+                .when(show_axes, |this| {
                     this.child(
                         div()
                             .absolute()
-                            .left(px(tooltip_left.unwrap_or(4.0)))
+                            .left(px(2.0))
+                            .top(px(0.0))
+                            .text_size(px(8.0))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{max:.0}{suffix}")),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2.0))
+                            .bottom(px(0.0))
+                            .text_size(px(8.0))
+                            .text_color(theme.muted_foreground)
+                            .child("0"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.0))
+                            .bottom(px(0.0))
+                            .text_size(px(8.0))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("-{range}s")),
+                    )
+                })
+                .when_some(tooltip, |this, text| {
+                    let near_right = state.relative.map(|value| value > 0.62).unwrap_or(false);
+                    this.child(
+                        div()
+                            .absolute()
+                            .when(!near_right, |this| this.left(px(tooltip_left.unwrap_or(4.0))))
+                            .when(near_right, |this| this.right(px(4.0)))
                             .top(px(2.0))
+                            .max_w(px(340.0))
                             .px_2()
                             .py_1()
                             .bg(theme.popover)
@@ -2992,6 +4846,7 @@ struct DetailsView {
     net_history: Vec<f32>,
     last_history: Instant,
     last_bounds: Option<WindowGeometry>,
+    summary_height: f32,
     range_open: bool,
     _task: Task<()>,
 }
@@ -3011,7 +4866,10 @@ impl ChartHost for DetailsView {
 impl Drop for DetailsView {
     fn drop(&mut self) {
         if let Some(bounds) = self.last_bounds {
-            update_ui_settings(|settings| settings.details_bounds = Some(bounds));
+            update_ui_settings(|settings| {
+                settings.details_bounds = Some(bounds);
+                settings.details_summary_height = self.summary_height;
+            });
         }
     }
 }
@@ -3065,6 +4923,7 @@ impl DetailsView {
             net_history: Vec::new(),
             last_history: Instant::now() - Duration::from_secs(2),
             last_bounds: None,
+            summary_height: settings.details_summary_height,
             range_open: false,
             _task: task,
         }
@@ -3271,15 +5130,157 @@ impl Render for DetailsView {
             })
             .child(div().flex_1())
             .child(self.range_buttons(cx));
+        let summary_height = self.summary_height;
+        let summary_splitter = div()
+            .id("details-splitter")
+            .w_full()
+            .h(px(5.0))
+            .flex_shrink_0()
+            .bg(theme.border)
+            .hover(|this| this.bg(theme.accent.opacity(0.6)))
+            .cursor_row_resize()
+            .on_drag(
+                PaneDrag {
+                    axis: PaneAxis::Vertical,
+                    start_pos: 0.0,
+                    start_size: summary_height,
+                },
+                |drag, _offset, _, cx| cx.new(|_| drag.clone()),
+            );
+        let summary_field = |label: &str, value: String| {
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .min_h(px(18.0))
+                .child(
+                    div()
+                        .w(px(74.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .child(value),
+                )
+        };
+        let summary = div()
+            .h(px(summary_height))
+            .min_h(px(summary_height))
+            .max_h(px(summary_height))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(theme.table_even)
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_row()
+            .gap_6()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(summary_field(
+                        "Identity",
+                        format!("PID {} · PPID {} · PGID {}", record.key.pid, record.ppid, record.pgid),
+                    ))
+                    .child(summary_field(
+                        "Session / TTY",
+                        format!("{} · {}", record.session, field_or_dash(&record.tty)),
+                    ))
+                    .child(summary_field("User", format!("{} · uid {} · gid {}", record.user, record.uid, record.gid)))
+                    .child(summary_field("CPU / time", format!("{} · {}", record.cpu_label(), format_duration_ns(record.cpu_time_ns))))
+                    .child(summary_field(
+                        "Threads / handles",
+                        format!("{} · {} · ports {}", record.threads, field_or_dash(&record.handles), field_or_dash(&record.ports)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(summary_field(
+                        "Memory",
+                        format!(
+                            "resident {} · private {} · virtual {} · swap {}",
+                            format_bytes(record.memory_bytes),
+                            field_bytes(&record.private_bytes),
+                            field_bytes(&record.virtual_bytes),
+                            field_bytes(&record.swap_bytes),
+                        ),
+                    ))
+                    .child(summary_field(
+                        "Arch",
+                        match &record.arch {
+                            FieldState::Value(arch) => {
+                                if arch.translated {
+                                    format!("{} (translated)", arch.label)
+                                } else {
+                                    arch.label.clone()
+                                }
+                            }
+                            FieldState::Unavailable(reason) => reason.clone(),
+                        },
+                    ))
+                    .child(summary_field("Signature", signature_label(&record)))
+                    .child(summary_field("Unit", match (&record.systemd_unit, &record.launchd_label) {
+                        (FieldState::Value(unit), _) => unit.clone(),
+                        (_, FieldState::Value(label)) => label.clone(),
+                        _ => field_or_reason(&record.cgroup),
+                    }))
+                    .child(summary_field(
+                        "Rates",
+                        format!(
+                            "disk {} / {} · net {} / {}",
+                            format_rate(record.disk_read_bps as f64),
+                            format_rate(record.disk_write_bps as f64),
+                            field_rate(&record.net_rx_bps),
+                            field_rate(&record.net_tx_bps),
+                        ),
+                    )),
+            );
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.axis != PaneAxis::Vertical {
+                        return;
+                    }
+                    let height = event.bounds.origin.y.as_f32()
+                        + event.bounds.size.height.as_f32()
+                        - event.event.position.y.as_f32();
+                    this.summary_height = height.clamp(60.0, 480.0);
+                    cx.notify();
+                },
+            ))
+            .on_drop(cx.listener(|this, _drag: &PaneDrag, _, cx| {
+                update_ui_settings(|settings| {
+                    settings.details_summary_height = this.summary_height;
+                });
+                cx.notify();
+            }))
             .child(header)
             .child(tabs)
             .child(div().flex_1().min_h(px(0.0)).p_2().child(body))
+            .child(summary_splitter)
+            .child(summary)
             .into_any_element()
     }
 }
@@ -3357,9 +5358,37 @@ fn details_general(view: &mut DetailsView, cx: &mut Context<DetailsView>) -> Any
     content.into_any_element()
 }
 
+fn field_bytes(value: &FieldState<u64>) -> String {
+    match value {
+        FieldState::Value(value) => format_bytes(*value),
+        FieldState::Unavailable(reason) => reason.clone(),
+    }
+}
+
+fn field_rate(value: &FieldState<f32>) -> String {
+    match value {
+        FieldState::Value(value) => format_rate(*value as f64),
+        FieldState::Unavailable(reason) => reason.clone(),
+    }
+}
+
 fn field_or_reason<T: ToString>(value: &FieldState<T>) -> String {
     match value {
         FieldState::Value(value) => value.to_string(),
+        FieldState::Unavailable(reason) => format!("Unavailable ({reason})"),
+    }
+}
+
+fn format_byte_field(value: &FieldState<u64>) -> String {
+    match value {
+        FieldState::Value(bytes) => format_bytes(*bytes),
+        FieldState::Unavailable(reason) => format!("Unavailable ({reason})"),
+    }
+}
+
+fn format_rate_field(value: &FieldState<f64>) -> String {
+    match value {
+        FieldState::Value(rate) => format_rate(*rate),
         FieldState::Unavailable(reason) => format!("Unavailable ({reason})"),
     }
 }
@@ -3369,13 +5398,13 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
     let cpu = slice_last(&view.cpu_history, range);
     let mem = slice_last(&view.mem_history, range);
     let disk = slice_last(&view.disk_history, range);
-    let theme = cx.theme().colors;
+    let palette = chart_palette(cx.theme().is_dark());
     let cpu_chart = chart_element(
         view,
         cx,
         "detail-cpu",
         "CPU",
-        vec![ChartSeries { name: "CPU".into(), values: cpu, color: theme.success }],
+        vec![ChartSeries { name: "CPU".into(), values: cpu, color: palette.kernel }],
         true,
         "%",
         false,
@@ -3385,7 +5414,7 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
         cx,
         "detail-memory",
         "Memory",
-        vec![ChartSeries { name: "Memory".into(), values: mem, color: theme.info }],
+        vec![ChartSeries { name: "Memory".into(), values: mem, color: palette.memory }],
         false,
         " MB",
         false,
@@ -3395,7 +5424,7 @@ fn details_performance(view: &mut DetailsView, cx: &mut Context<DetailsView>) ->
         cx,
         "detail-disk",
         "Disk",
-        vec![ChartSeries { name: "Disk".into(), values: disk, color: theme.warning }],
+        vec![ChartSeries { name: "Disk".into(), values: disk, color: palette.io_read }],
         false,
         " KB/s",
         false,
@@ -3701,12 +5730,14 @@ struct MonitorView {
     section_view: bool,
     focus_index: usize,
     item_ids: Vec<String>,
+    rail_width: f32,
     gpu_history: HashMap<String, VecDeque<f32>>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
     disk_history: HashMap<String, VecDeque<(f32, f32)>>,
     last_gpu_sample: Option<Instant>,
     last_network_sample: Option<Instant>,
     last_disk_sample: Option<Instant>,
+    hover_tip: Option<HoverTip>,
     focus_handle: FocusHandle,
     last_bounds: Option<WindowGeometry>,
     range_open: bool,
@@ -3728,7 +5759,10 @@ impl ChartHost for MonitorView {
 impl Drop for MonitorView {
     fn drop(&mut self) {
         if let Some(bounds) = self.last_bounds {
-            update_ui_settings(|settings| settings.statistics_bounds = Some(bounds));
+            update_ui_settings(|settings| {
+                settings.statistics_bounds = Some(bounds);
+                settings.statistics_rail_width = self.rail_width;
+            });
         }
     }
 }
@@ -3736,6 +5770,14 @@ impl Drop for MonitorView {
 impl MonitorView {
     fn new(stores: Arc<Stores>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = load_settings();
+        let column_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find a column…")
+        });
+        let _column_search_sub = cx.subscribe(&column_search, |_this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -3755,19 +5797,30 @@ impl MonitorView {
         });
         let mut charts = ChartState::new(settings.statistics_range);
         charts.hidden = settings.hidden_series.clone();
+        // Deterministic view selection for visual verification runs.
+        let (section_view, active_section) = match std::env::var("UNINFORMER_STATS_VIEW").ok().as_deref() {
+            Some("summary") => (false, String::new()),
+            Some(section) if !section.is_empty() => (true, section.to_string()),
+            _ => (
+                !settings.statistics_active.is_empty(),
+                settings.statistics_active,
+            ),
+        };
         Self {
             stores,
-            section_view: !settings.statistics_active.is_empty(),
+            section_view,
             charts,
-            active_section: settings.statistics_active,
+            active_section,
             focus_index: 0,
             item_ids: Vec::new(),
+            rail_width: settings.statistics_rail_width,
             gpu_history: HashMap::new(),
             network_history: HashMap::new(),
             disk_history: HashMap::new(),
             last_gpu_sample: None,
             last_network_sample: None,
             last_disk_sample: None,
+            hover_tip: None,
             focus_handle,
             last_bounds: None,
             range_open: false,
@@ -3907,7 +5960,7 @@ impl MonitorView {
         }
     }
 
-    fn render_summary(&mut self, items: &[StatsItem], cx: &mut Context<Self>) -> AnyElement {
+    fn render_summary(&mut self, items: &[StatsItem], row_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().colors;
         let mut content = div()
             .id("monitor-summary")
@@ -3932,7 +5985,7 @@ impl MonitorView {
                     )
                     .into_any_element()
             } else {
-                chart_element(
+                chart_element_sized(
                     self,
                     cx,
                     &format!("summary-{}", item.id),
@@ -3941,6 +5994,9 @@ impl MonitorView {
                     item.percent,
                     item.suffix,
                     item.stacked,
+                    row_height,
+                    false,
+                    false,
                 )
             };
             let id = item.id.clone();
@@ -3948,8 +6004,11 @@ impl MonitorView {
                 div()
                     .id(ElementId::Name(format!("summary-{}", item.id).into()))
                     .relative()
-                    .h(px(168.0))
+                    .h(px(row_height))
+                    .min_h(px(row_height))
+                    .max_h(px(row_height))
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(chart)
@@ -3959,9 +6018,14 @@ impl MonitorView {
                             .left(px(0.0))
                             .top(px(0.0))
                             .bottom(px(0.0))
-                            .w(px(260.0))
+                            .w(px(300.0))
                             .p_2()
-                            .bg(theme.background.opacity(0.86))
+                            .occlude()
+                            .bg(linear_gradient(
+                                90.0,
+                                linear_color_stop(theme.background, 0.0),
+                                linear_color_stop(theme.background.opacity(0.0), 1.0),
+                            ))
                             .flex()
                             .flex_col()
                             .justify_center()
@@ -3970,12 +6034,13 @@ impl MonitorView {
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
                                     .child(item.title.clone()),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(theme.foreground.opacity(0.78))
                                     .child(item.subtitle.clone()),
                             ),
                     )
@@ -4007,30 +6072,53 @@ impl MonitorView {
             .find(|item| item.id == self.active_section)
             .cloned()
             .unwrap_or_else(|| items[0].clone());
+        let rail_width = self.rail_width;
         let mut rail = div()
             .id("monitor-rail")
-            .w(px(132.0))
+            .w(px(rail_width))
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .overflow_y_scroll()
             .border_r_1()
             .border_color(theme.border);
+        let mut rail_items = div()
+            .id("monitor-rail-items")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll();
         for (index, item) in items.iter().enumerate() {
             let selected = item.id == active.id;
             let focused = index == self.focus_index;
             let id = item.id.clone();
-            let graph = rail_graph(&item.series, selected);
+            let graph = rail_graph(&item.series, selected, theme);
             let row = div()
                 .id(ElementId::Name(format!("rail-{}", item.id).into()))
                 .h(px(72.0))
                 .flex()
                 .flex_row()
                 .flex_shrink_0()
+                .relative()
+                .overflow_hidden()
                 .border_b_1()
                 .border_color(theme.border)
-                .when(selected, |this| this.bg(theme.table_active))
-                .when(focused && !selected, |this| this.border_l_2().border_color(theme.accent))
+                .when(selected, |this| {
+                    this.bg(theme.accent.opacity(0.18))
+                        .border_color(theme.border)
+                })
+                .when(focused && !selected, |this| this.border_1().border_color(theme.accent))
+                .when(selected, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(3.0))
+                            .bg(theme.accent),
+                    )
+                })
                 .child(div().w(px(48.0)).h_full().child(graph))
                 .child(
                     div()
@@ -4043,13 +6131,23 @@ impl MonitorView {
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected { theme.foreground } else { theme.foreground })
                                 .whitespace_nowrap()
-                                .child(item.title.clone()),
+                                .child(short_rail_title(&item.title)),
                         )
                         .child(
                             div()
                                 .text_size(px(12.0))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
                                 .child(short_subtitle(item)),
@@ -4059,8 +6157,9 @@ impl MonitorView {
                     this.focus_index = index;
                     this.enter_section(id.clone(), cx);
                 }));
-            rail = rail.child(row);
+            rail_items = rail_items.child(row);
         }
+        rail = rail.child(rail_items);
         rail = rail.child(
             div()
                 .id("monitor-back")
@@ -4124,12 +6223,47 @@ impl MonitorView {
                     .child(div().flex_1().text_size(px(12.0)).child(value.clone())),
             );
         }
-        div()
+        let splitter = div()
+            .id("monitor-rail-splitter")
+            .w(px(5.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.border)
+            .hover(|this| this.bg(theme.accent.opacity(0.6)))
+            .cursor_col_resize()
+            .on_drag(
+                PaneDrag {
+                    axis: PaneAxis::Horizontal,
+                    start_pos: 0.0,
+                    start_size: rail_width,
+                },
+                |drag, _offset, _, cx| cx.new(|_| drag.clone()),
+            );
+        let row = div()
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.axis != PaneAxis::Horizontal {
+                        return;
+                    }
+                    let width = event.event.position.x.as_f32()
+                        - event.bounds.origin.x.as_f32();
+                    this.rail_width = width.clamp(110.0, 420.0);
+                    cx.notify();
+                },
+            ))
+            .on_drop(cx.listener(|this, _drag: &PaneDrag, _, cx| {
+                update_ui_settings(|settings| {
+                    settings.statistics_rail_width = this.rail_width;
+                });
+                cx.notify();
+            }))
             .child(rail)
+            .child(splitter)
             .child(
                 div()
                     .flex_1()
@@ -4143,11 +6277,12 @@ impl MonitorView {
                         this.child(per_core_strip(
                             &self.stores.system.load_full().sample,
                             theme,
+                            cx,
                         ))
                     })
                     .child(details),
-            )
-            .into_any_element()
+            );
+        row.into_any_element()
     }
 }
 
@@ -4204,7 +6339,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     let system = view.stores.system.load_full();
     let history = view.stores.history.load_full();
     let sample = system.sample.clone();
-    let theme = cx.theme().colors;
+    let palette = chart_palette(cx.theme().is_dark());
     let mut items = Vec::new();
     let cpu_user = history_slice(&history.cpu_user, range);
     let cpu_system = history_slice(&history.cpu_system, range);
@@ -4217,8 +6352,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             sample.cpu_system_percent, sample.cpu_user_percent, idle
         ),
         series: vec![
-            ChartSeries { name: "Kernel".into(), values: cpu_system, color: theme.success },
-            ChartSeries { name: "User".into(), values: cpu_user, color: theme.danger },
+            ChartSeries { name: "Kernel".into(), values: cpu_system, color: palette.kernel },
+            ChartSeries { name: "User".into(), values: cpu_user, color: palette.user },
         ],
         percent: true,
         suffix: "%",
@@ -4229,6 +6364,26 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             ("Idle".into(), format!("{idle:.1}%")),
             ("Load".into(), format!("{:.2} {:.2} {:.2}", sample.load1, sample.load5, sample.load15)),
             ("Logical cores".into(), sample.per_core.len().to_string()),
+            (
+                "Core kinds".into(),
+                if sample.core_kinds_resolved {
+                    format!(
+                        "{} performance + {} efficiency",
+                        sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Performance).count(),
+                        sample.core_kinds.iter().filter(|kind| **kind == CoreKind::Efficiency).count()
+                    )
+                } else {
+                    "Unavailable (platform reports no performance levels)".to_string()
+                },
+            ),
+            (
+                "Threads / processes".into(),
+                format!(
+                    "{} threads · {} processes",
+                    view.stores.processes.load_full().thread_count(),
+                    view.stores.processes.load_full().process_count()
+                ),
+            ),
         ],
         unavailable: None,
     });
@@ -4237,7 +6392,7 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         id: "memory".to_string(),
         title: "Memory".to_string(),
         subtitle: format!("{:.1}% used", if sample.mem_total > 0 { sample.mem_used as f64 / sample.mem_total as f64 * 100.0 } else { 0.0 }),
-        series: vec![ChartSeries { name: "Used".into(), values: memory, color: theme.info }],
+        series: vec![ChartSeries { name: "Used".into(), values: memory, color: palette.memory }],
         percent: true,
         suffix: "%",
         stacked: false,
@@ -4256,8 +6411,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         title: "I/O".to_string(),
         subtitle: format!("R {}  W {}", format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64), format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64)),
         series: vec![
-            ChartSeries { name: "Read".into(), values: disk_read, color: theme.warning },
-            ChartSeries { name: "Write".into(), values: disk_write, color: theme.danger },
+            ChartSeries { name: "Read".into(), values: disk_read, color: palette.io_read },
+            ChartSeries { name: "Write".into(), values: disk_write, color: palette.io_write },
         ],
         percent: false,
         suffix: " B/s",
@@ -4278,16 +6433,22 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         items.push(StatsItem {
             id: format!("gpu:{}", adapter.name),
             title: format!("GPU · {}", adapter.name),
-            subtitle: field_or_reason(&adapter.utilization_percent),
-            series: vec![ChartSeries { name: "GPU".into(), values, color: theme.info }],
+            subtitle: match adapter.utilization_percent.value() {
+                Some(value) => format!("{value:.1}% utilized"),
+                None => field_or_reason(&adapter.utilization_percent),
+            },
+            series: vec![ChartSeries { name: "GPU".into(), values, color: palette.gpu }],
             percent: true,
             suffix: "%",
             stacked: false,
             details: vec![
                 ("Adapter".into(), adapter.adapter.clone()),
-                ("Utilization".into(), field_or_reason(&adapter.utilization_percent)),
-                ("Memory used".into(), field_or_reason(&adapter.memory_used)),
-                ("Memory total".into(), field_or_reason(&adapter.memory_total)),
+                ("Utilization".into(), match adapter.utilization_percent.value() {
+                    Some(value) => format!("{value:.1}%"),
+                    None => field_or_reason(&adapter.utilization_percent),
+                }),
+                ("Memory used".into(), format_byte_field(&adapter.memory_used)),
+                ("Memory total".into(), format_byte_field(&adapter.memory_total)),
             ],
             unavailable: None,
         });
@@ -4299,8 +6460,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         let write = history.iter().map(|(_, write)| *write).collect::<Vec<_>>();
         let (series, unavailable) = if read.len() >= 2 {
             let series = vec![
-                ChartSeries { name: "Read".into(), values: slice_last(&read, range).clone(), color: theme.warning },
-                ChartSeries { name: "Write".into(), values: slice_last(&write, range).clone(), color: theme.danger },
+                ChartSeries { name: "Read".into(), values: slice_last(&read, range).clone(), color: palette.io_read },
+                ChartSeries { name: "Write".into(), values: slice_last(&write, range).clone(), color: palette.io_write },
             ];
             (series, None)
         } else {
@@ -4325,10 +6486,10 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             details: vec![
                 ("Mount".into(), field_or_reason(&disk.mount)),
                 ("Filesystem".into(), field_or_reason(&disk.filesystem)),
-                ("Size".into(), field_or_reason(&disk.total_bytes)),
-                ("Free".into(), field_or_reason(&disk.free_bytes)),
-                ("Read".into(), field_or_reason(&disk.read_bps)),
-                ("Write".into(), field_or_reason(&disk.write_bps)),
+                ("Size".into(), format_byte_field(&disk.total_bytes)),
+                ("Free".into(), format_byte_field(&disk.free_bytes)),
+                ("Read".into(), format_rate_field(&disk.read_bps)),
+                ("Write".into(), format_rate_field(&disk.write_bps)),
                 ("SMART".into(), field_or_reason(&disk.smart)),
             ],
             unavailable,
@@ -4344,8 +6505,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         let tx = history.iter().map(|(_, tx)| *tx).collect::<Vec<_>>();
         let mini = if rx.len() >= 2 {
             vec![
-                ChartSeries { name: "Receive".into(), values: slice_last(&rx, range).clone(), color: theme.success },
-                ChartSeries { name: "Send".into(), values: slice_last(&tx, range).clone(), color: theme.info },
+                ChartSeries { name: "Receive".into(), values: slice_last(&rx, range).clone(), color: palette.net_rx },
+                ChartSeries { name: "Send".into(), values: slice_last(&tx, range).clone(), color: palette.net_tx },
             ]
         } else {
             Vec::new()
@@ -4381,20 +6542,29 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         details: sensors
             .sensors
             .iter()
-            .map(|sensor| (sensor.name.clone(), format!("{} {}", field_or_reason(&sensor.value), sensor.unit)))
+            .map(|sensor| {
+                let value = match sensor.value.value() {
+                    Some(value) => format!("{value:.2}"),
+                    None => field_or_reason(&sensor.value),
+                };
+                (sensor.name.clone(), format!("{value} {}", sensor.unit))
+            })
             .collect(),
         unavailable: None,
     });
     items.push(StatsItem {
         id: "power".to_string(),
         title: "Power".to_string(),
-        subtitle: sample.battery_percent.map(|value| format!("{value}%")).unwrap_or_else(|| "Unavailable".into()),
+        subtitle: sample
+            .battery_percent
+            .map(|value| format!("{value}%"))
+            .unwrap_or_else(|| "No battery present".into()),
         series: Vec::new(),
         percent: false,
         suffix: "",
         stacked: false,
         details: vec![
-            ("Battery".into(), sample.battery_percent.map(|value| format!("{value}%")).unwrap_or_else(|| "Unavailable".into())),
+            ("Battery".into(), sample.battery_percent.map(|value| format!("{value}%")).unwrap_or_else(|| "No battery present".into())),
             ("Charging".into(), sample.battery_charging.map(|value| if value { "Yes" } else { "No" }.to_string()).unwrap_or_else(|| "Unavailable".into())),
         ],
         unavailable: None,
@@ -4418,6 +6588,8 @@ impl Render for MonitorView {
             bounds.size.width.as_f32(),
             bounds.size.height.as_f32(),
         ));
+        let hover_tip = self.hover_tip.clone();
+        let window_dims = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
         let system = self.stores.system.load_full();
         let sample = &system.sample;
         let items = monitor_items(self, cx);
@@ -4431,7 +6603,10 @@ impl Render for MonitorView {
         let content = if self.section_view {
             self.render_section(&items, cx)
         } else {
-            self.render_summary(&items, cx)
+            let available = (bounds.size.height.as_f32() - 38.0 - 24.0 - 2.0).max(80.0);
+            let count = items.len().max(1) as f32;
+            let row_height = (available / count).clamp(82.0, 240.0).floor();
+            self.render_summary(&items, row_height, cx)
         };
         let footer = div()
             .flex()
@@ -4474,6 +6649,25 @@ impl Render for MonitorView {
             )
             .child(content)
             .child(footer)
+            .when_some(hover_tip, |this, tip| {
+                this.child(Shell::smart_tooltip(
+                    tip.text,
+                    tip.x,
+                    tip.y,
+                    window_dims,
+                    theme,
+                ))
+            })
+    }
+}
+
+fn short_rail_title(title: &str) -> String {
+    let mut chars = title.chars();
+    let short: String = chars.by_ref().take(15).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
     }
 }
 
@@ -4488,8 +6682,12 @@ fn short_subtitle(item: &StatsItem) -> String {
     }
 }
 
-fn rail_graph(series: &[ChartSeries], selected: bool) -> AnyElement {
-    let theme: Hsla = gpui_kit::rgb(if selected { 0x4f8cff } else { 0x8a8a8a }).into();
+fn rail_graph(series: &[ChartSeries], selected: bool, theme: ThemeColor) -> AnyElement {
+    let background = if selected {
+        theme.table_active
+    } else {
+        theme.background
+    };
     let series = series.to_vec();
     let max = series
         .iter()
@@ -4499,10 +6697,10 @@ fn rail_graph(series: &[ChartSeries], selected: bool) -> AnyElement {
     div()
         .size_full()
         .relative()
-        .bg(gpui_kit::rgb(0x000000).opacity(0.04))
+        .bg(background)
         .child(canvas(
-            move |bounds, _window, _cx| (bounds, series.clone(), max, theme),
-            move |_, (bounds, series, max, theme), window, _cx| {
+            move |bounds, _window, _cx| (bounds, series.clone(), max),
+            move |_, (bounds, series, max), window, _cx| {
                 let left = bounds.origin.x.as_f32();
                 let top = bounds.origin.y.as_f32();
                 let width = bounds.size.width.as_f32().max(1.0);
@@ -4539,7 +6737,7 @@ fn rail_graph(series: &[ChartSeries], selected: bool) -> AnyElement {
                         );
                     }
                     if let Ok(path) = line.build() {
-                        let _ = window.paint_path(path, theme);
+                        let _ = window.paint_path(path, series.color);
                     }
                 }
             },
@@ -4547,7 +6745,11 @@ fn rail_graph(series: &[ChartSeries], selected: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn per_core_strip(sample: &SystemSample, theme: ThemeColor) -> AnyElement {
+fn per_core_strip(
+    sample: &SystemSample,
+    theme: ThemeColor,
+    cx: &mut Context<MonitorView>,
+) -> AnyElement {
     let mut strip = div()
         .flex()
         .flex_row()
@@ -4556,14 +6758,35 @@ fn per_core_strip(sample: &SystemSample, theme: ThemeColor) -> AnyElement {
         .h(px(30.0))
         .flex_shrink_0()
         .overflow_hidden();
+    let performance = sample
+        .core_kinds
+        .iter()
+        .filter(|kind| **kind == CoreKind::Performance)
+        .count();
+    let efficiency = sample
+        .core_kinds
+        .iter()
+        .filter(|kind| **kind == CoreKind::Efficiency)
+        .count();
+    let label = if !sample.core_kinds_resolved {
+        "Cores (kind unknown)".to_string()
+    } else {
+        format!("Cores {performance}P + {efficiency}E")
+    };
     strip = strip.child(
         div()
-            .text_size(px(12.0))
+            .text_size(px(11.0))
             .text_color(theme.muted_foreground)
-            .w(px(48.0))
-            .child("Cores"),
+            .w(px(if sample.core_kinds_resolved { 130.0 } else { 118.0 }))
+            .whitespace_nowrap()
+            .child(label),
     );
     for (index, percent) in sample.per_core.iter().enumerate() {
+        let kind = sample
+            .core_kinds
+            .get(index)
+            .copied()
+            .unwrap_or(CoreKind::Unknown);
         let color = if *percent > 80.0 {
             theme.danger
         } else if *percent > 50.0 {
@@ -4571,18 +6794,37 @@ fn per_core_strip(sample: &SystemSample, theme: ThemeColor) -> AnyElement {
         } else {
             theme.success
         };
+        let percent_value = *percent;
+        let kind_color = match kind {
+            CoreKind::Performance => theme.accent,
+            CoreKind::Efficiency => theme.muted_foreground,
+            CoreKind::Unknown => theme.border,
+        };
         strip = strip.child(
             div()
                 .id(ElementId::Name(format!("core-{}", index).into()))
-                .w(px(26.0))
+                .w(px(30.0))
                 .h(px(22.0))
                 .rounded(px(2.0))
                 .bg(theme.table_even)
+                .border_1()
+                .border_color(kind_color.opacity(0.55))
                 .relative()
-                .tooltip({
-                    let text = format!("Core {index}: {percent:.1}%");
-                    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-                })
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    this.hover_tip = Some(HoverTip {
+                        text: format!(
+                            "{} core {index}: {percent_value:.1}%",
+                            kind.label()
+                        ),
+                        x: event.position.x.as_f32(),
+                        y: event.position.y.as_f32(),
+                    });
+                    cx.notify();
+                }))
+                .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                    this.hover_tip = None;
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .absolute()
@@ -4595,11 +6837,11 @@ fn per_core_strip(sample: &SystemSample, theme: ThemeColor) -> AnyElement {
                 .child(
                     div()
                         .absolute()
-                        .left(px(1.0))
+                        .left(px(2.0))
                         .top(px(1.0))
                         .text_size(px(8.0))
                         .text_color(theme.foreground)
-                        .child(format!("{}", index)),
+                        .child(format!("{}{}", kind.short(), index)),
                 ),
         );
     }

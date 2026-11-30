@@ -11,6 +11,11 @@ pub struct StatFields {
     pub name: String,
     pub state: char,
     pub ppid: u32,
+    pub pgrp: u32,
+    pub session: u32,
+    pub tty_nr: i32,
+    pub minflt: u64,
+    pub majflt: u64,
     pub utime: u64,
     pub stime: u64,
     pub threads: u32,
@@ -35,6 +40,11 @@ pub fn parse_stat(text: &str) -> Option<StatFields> {
     }
     let state = fields[0].chars().next()?;
     let ppid = fields[1].parse().ok()?;
+    let pgrp = fields[2].parse().ok()?;
+    let session = fields[3].parse().ok()?;
+    let tty_nr = fields[4].parse().unwrap_or(0);
+    let minflt = fields[7].parse().unwrap_or(0);
+    let majflt = fields[9].parse().unwrap_or(0);
     let utime = fields[11].parse().ok()?;
     let stime = fields[12].parse().ok()?;
     let priority = fields[15].parse().ok()?;
@@ -48,6 +58,11 @@ pub fn parse_stat(text: &str) -> Option<StatFields> {
         name,
         state,
         ppid,
+        pgrp,
+        session,
+        tty_nr,
+        minflt,
+        majflt,
         utime,
         stime,
         threads,
@@ -65,6 +80,7 @@ pub struct StatusFields {
     pub gid: u32,
     pub vm_rss: u64,
     pub vm_size: u64,
+    pub vm_swap: u64,
     pub threads: u32,
     pub cap_eff: Option<u64>,
     pub seccomp: Option<u32>,
@@ -93,6 +109,7 @@ pub fn parse_status(text: &str) -> StatusFields {
         gid,
         vm_rss: first("VmRSS:").unwrap_or(0).saturating_mul(1024),
         vm_size: first("VmSize:").unwrap_or(0).saturating_mul(1024),
+        vm_swap: first("VmSwap:").unwrap_or(0).saturating_mul(1024),
         threads: value("Threads:")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
