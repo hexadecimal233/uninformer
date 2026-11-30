@@ -6577,6 +6577,8 @@ struct MonitorView {
     npu_history: HashMap<String, VecDeque<f32>>,
     sensor_history: HashMap<String, VecDeque<f32>>,
     last_sensor_sample: Option<Instant>,
+    last_sensor_rows: Vec<uninformer_model::SensorRecord>,
+    last_sensor_seen: Option<Instant>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
     disk_history: HashMap<String, VecDeque<(f32, f32)>>,
     last_gpu_sample: Option<Instant>,
@@ -6670,6 +6672,8 @@ impl MonitorView {
             npu_history: HashMap::new(),
             sensor_history: HashMap::new(),
             last_sensor_sample: None,
+            last_sensor_rows: Vec::new(),
+            last_sensor_seen: None,
             network_history: HashMap::new(),
             disk_history: HashMap::new(),
             last_gpu_sample: None,
@@ -7212,7 +7216,7 @@ impl MonitorView {
                 active.percent,
                 active.suffix,
                 active.stacked,
-                280.0,
+                420.0,
                 true,
                 true,
             )
@@ -7862,7 +7866,18 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         details: net_details,
         unavailable: None,
     });
-    let sensors = view.stores.sensors.load_full();
+    let live_sensors = view.stores.sensors.load_full();
+    let mut sensors = (*live_sensors).clone();
+    if sensors.sensors.is_empty() && !view.last_sensor_rows.is_empty() {
+        sensors.sensors = view.last_sensor_rows.clone();
+    } else if !sensors.sensors.is_empty() {
+        view.last_sensor_rows = sensors.sensors.clone();
+        view.last_sensor_seen = Some(Instant::now());
+    }
+    let sensor_age = view
+        .last_sensor_seen
+        .map(|at| at.elapsed().as_secs())
+        .unwrap_or(0);
     let mut thermal_series = Vec::new();
     for sensor in sensors
         .sensors
@@ -7910,6 +7925,10 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         }
     }
     let mut thermal_details = Vec::new();
+    thermal_details.push((
+        "Data age".into(),
+        format!("{sensor_age}s ago"),
+    ));
     for sensor in sensors.sensors.iter().filter(|sensor| {
         sensor.unit.contains('C') || sensor.unit.contains('°') || sensor.category == "power"
     }) {
@@ -7985,12 +8004,23 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
     items.push(StatsItem {
         id: "power".to_string(),
         title: "Power".to_string(),
-        subtitle: sample
-            .system_power_watts
+        subtitle: sensors
+            .sensors
+            .iter()
+            .find(|sensor| sensor.name.contains("PSTR"))
+            .and_then(|sensor| sensor.value.value().copied())
             .map(|value| format!("{value:.1} W"))
+            .or_else(|| sample.system_power_watts.map(|value| format!("{value:.1} W")))
             .unwrap_or_else(|| "Power unavailable".into()),
         series: {
-            let values = history_slice(&history.battery_power, range);
+            let values = sensors
+                .sensors
+                .iter()
+                .find(|sensor| sensor.name.contains("PSTR"))
+                .and_then(|sensor| history.sensors.get(&sensor.name))
+                .map(|values| slice_last(values, range))
+                .filter(|values| values.len() >= 2)
+                .unwrap_or_else(|| history_slice(&history.battery_power, range));
             if values.len() >= 2 {
                 vec![ChartSeries { name: "System power".into(), values, color: palette.io_read }]
             } else {
@@ -8002,12 +8032,17 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         stacked: false,
         details: {
             let mut rows = Vec::new();
+            let pstr = sensors
+                .sensors
+                .iter()
+                .find(|sensor| sensor.name.contains("PSTR"))
+                .and_then(|sensor| sensor.value.value().copied());
             rows.push((
                 "System power".into(),
-                sample
-                    .system_power_watts
+                pstr
                     .map(|value| format!("{value:.2} W"))
-                    .unwrap_or_else(|| "Unavailable\u{1}SMC PSTR/PPBR/PDTR are not readable".into()),
+                    .or_else(|| sample.system_power_watts.map(|value| format!("{value:.2} W")))
+                    .unwrap_or_else(|| "Unavailable\u{1}SMC PSTR is not readable".into()),
             ));
             for sensor in sensors.sensors.iter().filter(|sensor| {
                 sensor.category == "power"

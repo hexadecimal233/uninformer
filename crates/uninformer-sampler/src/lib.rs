@@ -143,8 +143,32 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
     let platform: Arc<dyn Platform> = Arc::from(platform);
     let stores = Arc::new(Stores::new(platform.clone()));
     let stop = Arc::new(AtomicBool::new(false));
+    let system_beat = Arc::new(AtomicU64::new(0));
     let mut threads = Vec::new();
 
+    {
+        let stop = stop.clone();
+        let beat = system_beat.clone();
+        threads.push(
+            thread::Builder::new()
+                .name("uninformer-system-watchdog".into())
+                .spawn(move || {
+                    let mut last = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::sleep(interval() * 3);
+                        let now = beat.load(Ordering::Relaxed);
+                        if now == last && !stop.load(Ordering::Relaxed) {
+                            eprintln!(
+                                "uninformer: system sampler has not published for {} ms",
+                                interval().as_millis() * 3
+                            );
+                        }
+                        last = now;
+                    }
+                })
+                .expect("spawn system watchdog"),
+        );
+    }
     let mut process_source = platform.process_source();
     let process_stores = stores.clone();
     let process_stop = stop.clone();
@@ -252,6 +276,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                     }
 
                     generation = generation.wrapping_add(1);
+                    system_beat.fetch_add(1, Ordering::Relaxed);
                     system_stores.system.store(Arc::new(SystemSnapshot {
                         generation,
                         sampled_at: Instant::now(),
