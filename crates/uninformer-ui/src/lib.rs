@@ -1,4 +1,4 @@
-//! GPUI shell for Unix Informer. The main window is the live process list;
+//! GPUI shell for uninformer. The main window is the live process list;
 //! System Monitor and process details are independent non-modal windows.
 
 mod launch;
@@ -72,7 +72,7 @@ pub fn run(handle: SamplerHandle) -> anyhow::Result<()> {
             window_bounds: Some(geometry_bounds(startup_settings.main_bounds, (60.0, 60.0, 1380.0, 820.0))),
             window_min_size: Some(size(px(980.0), px(520.0))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Unix Informer".into()),
+                title: Some("Uninformer".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -81,7 +81,7 @@ pub fn run(handle: SamplerHandle) -> anyhow::Result<()> {
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| Shell::new(stores, tick_rx, tray, tray_rx, sampler, window, cx))
         })
-        .expect("open Unix Informer main window");
+        .expect("open Uninformer main window");
     });
     Ok(())
 }
@@ -4645,7 +4645,7 @@ impl Shell {
                 );
             }
             _ => {
-                content = content.child(section_label("Unix Informer", theme));
+                content = content.child(section_label("Uninformer", theme));
                 content = content.child(
                     div()
                         .text_size(px(12.0))
@@ -5163,6 +5163,7 @@ fn module_color(kind: ModuleKind) -> Hsla {
 }
 
 fn module_value(item: &StatsItem) -> (String, f32) {
+    let has_series = item.series.iter().any(|series| !series.values.is_empty());
     let last: f32 = item
         .series
         .iter()
@@ -5174,7 +5175,14 @@ fn module_value(item: &StatsItem) -> (String, f32) {
         .flat_map(|series| series.values.iter().copied())
         .fold(0.0f32, f32::max)
         .max(1.0);
-    let value = if item.percent {
+    let value = if !has_series {
+        item.subtitle
+            .split(' ')
+            .next()
+            .unwrap_or(&item.subtitle)
+            .trim()
+            .to_string()
+    } else if item.percent {
         format!("{:.1}%", last.clamp(0.0, 100.0))
     } else if item.suffix.contains("B/s") {
         format_rate(last as f64)
@@ -6156,12 +6164,7 @@ fn module_subtitle(item: &StatsItem) -> String {
         ModuleKind::Network => format!("{value} throughput"),
         ModuleKind::Battery => value,
         ModuleKind::Power => value,
-        ModuleKind::Thermal => item
-            .subtitle
-            .split(' ')
-            .next()
-            .unwrap_or(&item.subtitle)
-            .to_string(),
+        ModuleKind::Thermal => item.subtitle.clone(),
         ModuleKind::Io => format!("{value} I/O"),
         ModuleKind::Other => value,
     }
@@ -7522,52 +7525,6 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             unavailable: None,
         });
     }
-    if let Some(npu) = &sample.npu {
-        items.push(StatsItem {
-            id: "npu".to_string(),
-            title: "NPU".to_string(),
-            subtitle: npu.name.clone(),
-            series: Vec::new(),
-            percent: false,
-            suffix: "",
-            stacked: false,
-            details: vec![
-                ("Model".into(), npu.name.clone()),
-                (
-                    "Cores".into(),
-                    npu.cores.map(|cores| cores.to_string()).unwrap_or_else(|| "Unknown".into()),
-                ),
-                (
-                    "Architecture".into(),
-                    npu.arch.clone().unwrap_or_else(|| "Unknown".into()),
-                ),
-                (
-                    "Utilization".into(),
-                    match npu.utilization_percent.value() {
-                        Some(value) => format!("{value:.1}%"),
-                        None => format!(
-                            "Unavailable\u{1}{}",
-                            npu.utilization_percent.reason().unwrap_or("No NPU utilization counter")
-                        ),
-                    },
-                ),
-                (
-                    "Power".into(),
-                    match npu.power_watts.value() {
-                        Some(value) => format!("{value:.2} W"),
-                        None => format!(
-                            "Unavailable\u{1}{}",
-                            npu.power_watts.reason().unwrap_or("No NPU power counter")
-                        ),
-                    },
-                ),
-                ("Memory".into(), "Unavailable\u{1}No per-NPU memory counter".into()),
-                ("Temperature".into(), "Unavailable\u{1}No NPU temperature sensor".into()),
-                ("Driver".into(), "Apple Neural Engine (ioreport/SMC source)".into()),
-            ],
-            unavailable: None,
-        });
-    }
     let npus = view.stores.npus.load_full();
     for device in &npus.devices {
         let utilization = device
@@ -7610,8 +7567,8 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         }
         items.push(StatsItem {
             id: format!("npu:{}", device.name),
-            title: format!("NPU: {}", device.name),
-            subtitle: utilization.clone(),
+            title: "NPU 0".to_string(),
+            subtitle: device.name.clone(),
             series: if values.is_empty() {
                 Vec::new()
             } else {
