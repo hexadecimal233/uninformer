@@ -202,7 +202,7 @@ fn format_smart(info: &SmartInfo) -> String {
     if parts.is_empty() {
         format!("SMART available ({})", info.source)
     } else {
-        parts.join(" · ")
+        parts.join("\n")
     }
 }
 
@@ -307,7 +307,7 @@ fn snapshot_for(status: &str, connected: Result<HelperCapabilities, String>) -> 
             snapshot.capabilities = capabilities_rows(&caps);
             snapshot.notes = caps.notes.clone();
             snapshot.status_detail = format!(
-                "Connected · protocol {} · helper {}",
+                "Connected\nProtocol {}\nHelper {}",
                 caps.protocol,
                 if caps.helper_version.is_empty() {
                     "unknown"
@@ -632,7 +632,7 @@ mod memory_helper_tests {
             .call(RequestOp::SmartRead { device: "disk0".into() })
             .unwrap();
         match smart {
-            ResponseOp::Smart(info) => assert_eq!(format_smart(&info), "Fake · Healthy · 30 °C · 2% used"),
+            ResponseOp::Smart(info) => assert_eq!(format_smart(&info), "Fake\nHealthy\n30 °C\n2% used"),
             other => panic!("unexpected smart: {other:?}"),
         }
         drop(client);
