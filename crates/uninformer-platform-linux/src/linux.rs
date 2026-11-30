@@ -988,7 +988,7 @@ impl LinuxSystemSource {
 impl SystemSource for LinuxSystemSource {
     fn sample(&mut self) -> SystemSample {
         let now = Instant::now();
-        let (cpu_percent, cpu_user_percent, cpu_system_percent, per_core, brand) =
+        let (cpu_percent, cpu_user_percent, cpu_system_percent, per_core, per_core_user, per_core_system, brand) =
             read_cpu(&mut self.previous_cores);
         let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         let (load1, load5, load15) =
@@ -1010,6 +1010,8 @@ impl SystemSource for LinuxSystemSource {
             cpu_user_percent,
             cpu_system_percent,
             per_core,
+            per_core_user,
+            per_core_system,
             core_kinds,
             core_kinds_resolved,
             core_kind_source,
@@ -1081,9 +1083,11 @@ fn rate_pair(
     output
 }
 
-fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, f32, f32, Vec<f32>, String) {
+fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>, String) {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let mut per_core = Vec::new();
+    let mut per_core_user = Vec::new();
+    let mut per_core_system = Vec::new();
     let mut current = Vec::new();
     let mut total_user = 0u64;
     let mut total_system = 0u64;
@@ -1119,13 +1123,21 @@ fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, f32, f32, Vec<f32>, String) {
                 .saturating_add(deltas[2]);
             total_ticks = total_ticks.saturating_add(total);
             if total > 0 {
+                per_core_user.push((deltas[0] as f64 / total as f64 * 100.0) as f32);
+                per_core_system.push(((deltas[1] + deltas[2]) as f64 / total as f64 * 100.0) as f32);
                 ((total - deltas[3]) as f64 / total as f64 * 100.0) as f32
             } else {
+                per_core_user.push(0.0);
+                per_core_system.push(0.0);
                 0.0
             }
         } else {
             0.0
         };
+        if per_core_user.len() < per_core.len() + 1 {
+            per_core_user.push(0.0);
+            per_core_system.push(0.0);
+        }
         per_core.push(percent);
         current.push(ticks);
     }
@@ -1157,6 +1169,8 @@ fn read_cpu(previous: &mut Vec<[u64; 4]>) -> (f32, f32, f32, Vec<f32>, String) {
         user_percent,
         system_percent,
         per_core,
+        per_core_user,
+        per_core_system,
         brand,
     )
 }

@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
@@ -17,7 +17,8 @@ use objc2_core_foundation::{
     CFBoolean, CFBundle, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL,
 };
 use objc2_io_kit::{
-    IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceGetMatchingService,
+    IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperty, IORegistryEntryFromPath,
+    IORegistryEntryGetChildIterator, IORegistryEntryGetName, IOServiceGetMatchingService,
     IOServiceGetMatchingServices, IOServiceMatching,
 };
 use uninformer_model::{
@@ -784,10 +785,9 @@ impl ProcessSource for MacProcessSource {
                         let cpu_delta = cpu_ns.saturating_sub(previous.cpu_ns);
                         let read_delta = disk_read.saturating_sub(previous.disk_read);
                         let write_delta = disk_write.saturating_sub(previous.disk_write);
-                        let per_core =
-                            (cpu_delta as f64 / 1_000_000_000.0 / elapsed * 100.0) as f32;
+                        let per_core = cpu_percent_from_delta(cpu_delta, elapsed);
                         (
-                            per_core / self.logical_cpus as f32,
+                            per_core / self.logical_cpus.max(1.0) as f32,
                             (read_delta as f64 / elapsed) as f32,
                             (write_delta as f64 / elapsed) as f32,
                         )
@@ -798,8 +798,18 @@ impl ProcessSource for MacProcessSource {
                     (0.0, 0.0, 0.0)
                 };
 
+            if cpu_percent == 0.0 {
+                // First sample (or a reset previous map): report the lifetime
+                // average rather than a misleading zero.
+                let age = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs().saturating_sub(bsd.pbi_start_tvsec))
+                    .unwrap_or(0)
+                    .max(1);
+                let average = (cpu_ns as f64 / 1_000_000_000.0 / age as f64 * 100.0) as f32;
+                cpu_percent = (average / self.logical_cpus as f32).min(100.0);
+            }
             let cpu_per_core_percent = cpu_percent * self.logical_cpus as f32;
-            let _ = &mut cpu_percent;
             next_previous.insert(
                 key,
                 PrevProc {
@@ -1028,7 +1038,8 @@ impl Default for MacSystemSource {
 impl SystemSource for MacSystemSource {
     fn sample(&mut self) -> SystemSample {
         let now = Instant::now();
-        let (cpu_percent, cpu_user_percent, cpu_system_percent, per_core) = self.cpu();
+        let (cpu_percent, cpu_user_percent, cpu_system_percent, per_core, per_core_user, per_core_system) =
+            self.cpu();
         let (mem_total, mem_used, swap_total, swap_used) = memory();
         let (load1, load5, load15) = load_average();
         let uptime_secs = uptime_secs();
@@ -1052,6 +1063,8 @@ impl SystemSource for MacSystemSource {
             cpu_user_percent,
             cpu_system_percent,
             per_core,
+            per_core_user,
+            per_core_system,
             core_kinds,
             core_kinds_resolved,
             core_kind_source,
@@ -1079,7 +1092,7 @@ impl SystemSource for MacSystemSource {
 }
 
 impl MacSystemSource {
-    fn cpu(&mut self) -> (f32, f32, f32, Vec<f32>) {
+    fn cpu(&mut self) -> (f32, f32, f32, Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut processor_count = 0u32;
         let mut info: *mut i32 = ptr::null_mut();
         let mut info_count = 0u32;
@@ -1093,10 +1106,12 @@ impl MacSystemSource {
             )
         };
         if result != 0 || info.is_null() {
-            return (0.0, 0.0, 0.0, Vec::new());
+            return (0.0, 0.0, 0.0, Vec::new(), Vec::new(), Vec::new());
         }
 
         let mut cores = Vec::with_capacity(processor_count as usize);
+        let mut cores_user = Vec::with_capacity(processor_count as usize);
+        let mut cores_system = Vec::with_capacity(processor_count as usize);
         let mut current = Vec::with_capacity(processor_count as usize);
         let mut total_user = 0u64;
         let mut total_system = 0u64;
@@ -1112,6 +1127,8 @@ impl MacSystemSource {
                     *info.add(base + 3) as u64,
                 ]
             };
+            let mut core_user = 0.0f32;
+            let mut core_system = 0.0f32;
             let percent = if let Some(previous) = self.previous_cores.get(index) {
                 let user = ticks[0].saturating_sub(previous[0]);
                 let system = ticks[1].saturating_sub(previous[1]);
@@ -1123,6 +1140,8 @@ impl MacSystemSource {
                 total_idle = total_idle.saturating_add(idle);
                 total_nice = total_nice.saturating_add(nice);
                 if total > 0 {
+                    core_user = (user as f64 / total as f64 * 100.0) as f32;
+                    core_system = ((system.saturating_add(nice)) as f64 / total as f64 * 100.0) as f32;
                     ((total.saturating_sub(idle)) as f64 / total as f64 * 100.0) as f32
                 } else {
                     0.0
@@ -1131,6 +1150,8 @@ impl MacSystemSource {
                 0.0
             };
             cores.push(percent);
+            cores_user.push(core_user);
+            cores_system.push(core_system);
             current.push(ticks);
         }
         unsafe {
@@ -1158,7 +1179,7 @@ impl MacSystemSource {
         } else {
             (0.0, 0.0)
         };
-        (average, user_percent, system_percent, cores)
+        (average, user_percent, system_percent, cores, cores_user, cores_system)
     }
 }
 
@@ -1187,150 +1208,475 @@ fn scan_dev_ttys() -> HashMap<u32, String> {
     map
 }
 
-/// Resolve logical CPU kinds from the IOKit device-tree `cluster-type`
-/// letters joined with `host_processor_info` index order.
+/// Resolve logical CPU kinds from the IOKit device-tree CPU nodes.
 ///
-/// Verified on this host: `/device-tree/cpus/cpuN` reports E,E,E,E,P,P and a
-/// busy thread raised `host_processor_info` indices 4 and 5, so index order is
-/// the same logical-cpu order. M5/M6 add a Super tier: with `hw.nperflevels`
-/// >= 3, `P` means Super and `M` means Performance; without a Super tier,
-/// `P` means Performance. Intel/VMs without cluster data stay Unknown.
+/// Primary source: `IODeviceTree:/cpus`, one child per logical CPU (`cpuN`).
+/// Each node carries `cluster-type` (`E`/`P`/`M`/`S`) and `logical-cpu-id`
+/// (plus `cpu-id`, `logical-cluster-id`, `cluster-id`, `perflevel`, recorded
+/// for diagnostics). The map is joined to `host_processor_info` by
+/// `logical-cpu-id`; no E-first/P-first ordering is assumed.
+///
+/// Tier names and sizes come from `hw.perflevelN.{name,logicalcpu}`. A cluster
+/// letter is mapped to a tier by matching its cluster size to a perflevel's
+/// logical CPU count. If counts tie, only evidence-backed letter semantics are
+/// used: `E`=Efficiency, `S`=Super, `M`=Performance, and `P`=Super when the
+/// machine reports a Super tier (M5/M6), otherwise `P`=Performance (M1-M4).
+/// Anything unresolved stays `Unknown`; the source string says why.
 fn mac_core_kinds(core_count: usize) -> (Vec<CoreKind>, bool, String) {
-    let mut letters = io_cpu_letters();
-    letters.sort_by_key(|(index, _)| *index);
-    let resolved = letters.len() == core_count && core_count > 0;
-    if !resolved {
-        // Fallback: counts are still real, but the index join is inferred from
-        // the observed E-first order on M1 Pro and this host. Mark the source
-        // as inferred rather than presenting it as a per-CPU mapping.
-        let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0);
-        let performance = sysctl_i32(b"hw.perflevel0.logicalcpu").unwrap_or(0).max(0) as usize;
-        let super_tier = if levels >= 3 {
-            sysctl_i32(b"hw.perflevel0.logicalcpu").unwrap_or(0).max(0) as usize
-        } else {
-            0
-        };
-        let efficiency = if levels >= 2 {
-            sysctl_i32(b"hw.perflevel1.logicalcpu").unwrap_or(0).max(0) as usize
-        } else {
-            0
-        };
-        if levels == 0 || (performance == 0 && efficiency == 0 && super_tier == 0) {
-            return (
-                vec![CoreKind::Unknown; core_count],
-                false,
-                "No hw.perflevel topology and no IOKit cluster data".to_string(),
-            );
-        }
-        let super_count = if levels >= 3 { super_tier } else { 0 };
-        let performance = if levels >= 3 {
-            sysctl_i32(b"hw.perflevel1.logicalcpu").unwrap_or(0).max(0) as usize
-        } else {
-            performance
-        };
-        let efficiency = if levels >= 3 {
-            sysctl_i32(b"hw.perflevel2.logicalcpu").unwrap_or(0).max(0) as usize
-        } else {
-            efficiency
-        };
-        let mut kinds = Vec::with_capacity(core_count);
-        for index in 0..core_count {
-            let kind = if index < efficiency {
-                CoreKind::Efficiency
-            } else if index < efficiency + performance {
-                CoreKind::Performance
-            } else if index < efficiency + performance + super_count {
-                CoreKind::Super
-            } else {
-                CoreKind::Unknown
-            };
-            kinds.push(kind);
-        }
-        let resolved = kinds.iter().any(|kind| *kind != CoreKind::Unknown);
-        return (
-            kinds,
-            resolved,
-            format!(
-                "hw.perflevel counts, E-first order inferred (IOKit cluster data unavailable: {} CPUs)",
-                letters.len()
-            ),
-        );
-    }
-    let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0);
-    let has_super = levels >= 3;
-    let mut kinds = vec![CoreKind::Unknown; core_count];
-    for (index, letter) in letters {
-        if index >= core_count {
-            continue;
-        }
-        kinds[index] = match letter {
-            b'E' => CoreKind::Efficiency,
-            b'M' => CoreKind::Performance,
-            b'P' => {
-                if has_super {
-                    CoreKind::Super
-                } else {
-                    CoreKind::Performance
-                }
-            }
-            b'S' => CoreKind::Super,
-            _ => CoreKind::Unknown,
-        };
-    }
-    let any_unknown = kinds.iter().any(|kind| *kind == CoreKind::Unknown);
-    let source = if has_super {
-        "IOKit cluster-type E/M/P + hw.nperflevels (P=Super, M=Performance)".to_string()
-    } else {
-        "IOKit cluster-type E/P + host_processor_info order".to_string()
-    };
-    (
-        kinds,
-        !any_unknown,
-        if any_unknown {
-            format!("{source}; unknown cluster letter present")
-        } else {
-            source
-        },
-    )
+    let (nodes, origin) = io_cpu_nodes();
+    let tiers = read_perf_tiers();
+    classify_cpu_nodes(&nodes, core_count, &tiers, &origin)
 }
 
-fn io_cpu_letters() -> Vec<(usize, u8)> {
-    let mut result = Vec::new();
-    let Some(matching) = (unsafe { IOServiceMatching(c"IOPlatformDevice".as_ptr()) }) else {
-        return result;
-    };
-    let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
-    let mut iterator = 0u32;
-    if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut iterator) } != 0 {
-        return result;
+const CPU_PROPERTY_KEYS: [&str; 6] = [
+    "cluster-type",
+    "logical-cpu-id",
+    "cpu-id",
+    "logical-cluster-id",
+    "cluster-id",
+    "perflevel",
+];
+
+/// One CPU node's raw properties. Kept platform-independent so captured
+/// property dictionaries can be tested without IOKit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CpuNode {
+    name: String,
+    cluster_type: Option<u8>,
+    logical_cpu_id: Option<u32>,
+    cpu_id: Option<u32>,
+    logical_cluster_id: Option<i64>,
+    cluster_id: Option<i64>,
+    perflevel: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawProp {
+    Integer(i64),
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+impl RawProp {
+    fn first_letter(&self) -> Option<u8> {
+        let bytes = match self {
+            Self::Bytes(bytes) => bytes.as_slice(),
+            Self::Text(text) => text.as_bytes(),
+            Self::Integer(_) => return None,
+        };
+        bytes
+            .iter()
+            .copied()
+            .find(|byte| byte.is_ascii_alphabetic())
+            .map(|byte| byte.to_ascii_uppercase())
     }
-    loop {
-        let entry = IOIteratorNext(iterator);
-        if entry == 0 {
-            break;
-        }
-        let name = property_string(entry, "name").unwrap_or_default();
-        if let Some(index) = name
-            .strip_prefix("cpu")
-            .and_then(|rest| rest.parse::<usize>().ok())
-        {
-            if let Some(value) = property(entry, "cluster-type") {
-                let letter = if let Some(data) = value.downcast_ref::<CFData>() {
-                    unsafe { data.as_bytes_unchecked() }.first().copied()
-                } else {
-                    value
-                        .downcast_ref::<CFString>()
-                        .and_then(|text| text.to_string().bytes().next())
-                };
-                if let Some(letter) = letter {
-                    result.push((index, letter));
+
+    fn integer(&self) -> Option<i64> {
+        match self {
+            Self::Integer(value) => Some(*value),
+            Self::Bytes(bytes) => match bytes.as_slice() {
+                [value] => Some(*value as i64),
+                [a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d]) as i64),
+                [a, b, c, d, e, f, g, h] => {
+                    Some(u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) as i64)
                 }
+                _ => None,
+            },
+            Self::Text(text) => text.trim().parse().ok(),
+        }
+    }
+
+    fn u32(&self) -> Option<u32> {
+        self.integer().and_then(|value| u32::try_from(value).ok())
+    }
+}
+
+impl CpuNode {
+    fn from_properties(name: &str, properties: &[(&str, RawProp)]) -> Self {
+        let find = |key: &str| {
+            properties
+                .iter()
+                .find(|(candidate, _)| *candidate == key)
+                .map(|(_, value)| value)
+        };
+        Self {
+            name: name.to_string(),
+            cluster_type: find("cluster-type").and_then(RawProp::first_letter),
+            logical_cpu_id: find("logical-cpu-id").and_then(RawProp::u32),
+            cpu_id: find("cpu-id").and_then(RawProp::u32),
+            logical_cluster_id: find("logical-cluster-id").and_then(RawProp::integer),
+            cluster_id: find("cluster-id").and_then(RawProp::integer),
+            perflevel: find("perflevel").and_then(RawProp::integer),
+        }
+    }
+
+    fn index(&self) -> Option<usize> {
+        self.logical_cpu_id
+            .map(|value| value as usize)
+            .or_else(|| self.cpu_id.map(|value| value as usize))
+            .or_else(|| {
+                let rest = self.name.strip_prefix("cpu")?;
+                let digits = rest.split('@').next()?;
+                digits.parse::<usize>().ok()
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PerfTier {
+    name: String,
+    count: usize,
+    kind: Option<CoreKind>,
+}
+
+fn read_perf_tiers() -> Vec<PerfTier> {
+    let levels = sysctl_i32(b"hw.nperflevels").unwrap_or(0).max(0) as usize;
+    let mut tiers = Vec::with_capacity(levels);
+    for index in 0..levels {
+        let name_key = format!("hw.perflevel{index}.name");
+        let cpu_key = format!("hw.perflevel{index}.logicalcpu");
+        let name = sysctl_string(name_key.as_bytes()).unwrap_or_default();
+        let count = sysctl_i32(cpu_key.as_bytes()).unwrap_or(0).max(0) as usize;
+        if count == 0 {
+            continue;
+        }
+        tiers.push(PerfTier {
+            kind: tier_kind(&name),
+            name,
+            count,
+        });
+    }
+    tiers
+}
+
+fn tier_kind(name: &str) -> Option<CoreKind> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.contains("super") {
+        Some(CoreKind::Super)
+    } else if name.contains("performance") {
+        Some(CoreKind::Performance)
+    } else if name.contains("efficiency") {
+        Some(CoreKind::Efficiency)
+    } else {
+        None
+    }
+}
+
+fn classify_cpu_nodes(
+    nodes: &[CpuNode],
+    core_count: usize,
+    tiers: &[PerfTier],
+    origin: &str,
+) -> (Vec<CoreKind>, bool, String) {
+    if core_count == 0 {
+        return (Vec::new(), false, format!("{origin}: no logical CPUs"));
+    }
+
+    let mut groups: BTreeMap<u8, usize> = BTreeMap::new();
+    for node in nodes {
+        if let Some(letter) = node.cluster_type {
+            *groups.entry(letter).or_default() += 1;
+        }
+    }
+
+    let mut letter_kind: BTreeMap<u8, CoreKind> = BTreeMap::new();
+    for (letter, count) in &groups {
+        let matching: Vec<CoreKind> = tiers
+            .iter()
+            .filter(|tier| tier.count == *count)
+            .filter_map(|tier| tier.kind)
+            .collect();
+        if let Some(first) = matching.first() {
+            if matching.iter().all(|kind| kind == first) {
+                letter_kind.insert(*letter, *first);
             }
         }
+    }
+
+    let has_tier = |kind: CoreKind| tiers.iter().any(|tier| tier.kind == Some(kind));
+    if has_tier(CoreKind::Efficiency) {
+        letter_kind.entry(b'E').or_insert(CoreKind::Efficiency);
+    }
+    if has_tier(CoreKind::Super) {
+        letter_kind.entry(b'S').or_insert(CoreKind::Super);
+        // M5/M6: P is the Super cluster and M is Performance.
+        letter_kind.entry(b'P').or_insert(CoreKind::Super);
+        if has_tier(CoreKind::Performance) {
+            letter_kind.entry(b'M').or_insert(CoreKind::Performance);
+        }
+    } else if has_tier(CoreKind::Performance) {
+        letter_kind.entry(b'P').or_insert(CoreKind::Performance);
+    }
+    if tiers.is_empty() {
+        // No perflevel names: the letters are self-describing for E/M/S, but
+        // P is ambiguous between Performance and Super, so it stays Unknown.
+        letter_kind.entry(b'E').or_insert(CoreKind::Efficiency);
+        letter_kind.entry(b'M').or_insert(CoreKind::Performance);
+        letter_kind.entry(b'S').or_insert(CoreKind::Super);
+    }
+
+    let mut kinds = vec![CoreKind::Unknown; core_count];
+    let mut seen = vec![false; core_count];
+    let mut issues = Vec::new();
+    for node in nodes {
+        let Some(index) = node.index() else {
+            issues.push(format!("{} has no logical-cpu-id/cpuN index", node.name));
+            continue;
+        };
+        if index >= core_count {
+            issues.push(format!("{} logical id {index} >= {core_count}", node.name));
+            continue;
+        }
+        if seen[index] {
+            issues.push(format!("{} duplicates logical id {index}", node.name));
+            continue;
+        }
+        seen[index] = true;
+        match node.cluster_type {
+            Some(letter) => match letter_kind.get(&letter) {
+                Some(kind) => kinds[index] = *kind,
+                None => issues.push(format!(
+                    "{} cluster-type '{}' has no tier",
+                    node.name, letter as char
+                )),
+            },
+            None => issues.push(format!("{} has no cluster-type property", node.name)),
+        }
+    }
+    let missing: Vec<String> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, present)| !**present)
+        .map(|(index, _)| index.to_string())
+        .collect();
+    if !missing.is_empty() {
+        issues.push(format!("missing logical ids: {}", missing.join(",")));
+    }
+    let unresolved: Vec<String> = groups
+        .keys()
+        .filter(|letter| !letter_kind.contains_key(letter))
+        .map(|letter| (char::from(*letter)).to_string())
+        .collect();
+    if !unresolved.is_empty() {
+        issues.push(format!("unmapped letters: {}", unresolved.join(",")));
+    }
+
+    let mut source = format!(
+        "{origin}: {} cpu nodes; {}; letters {}",
+        nodes.len(),
+        tier_summary(tiers),
+        letter_summary(&letter_kind)
+    );
+    if !issues.is_empty() {
+        source.push_str("; ");
+        source.push_str(&issues.join("; "));
+    }
+    let resolved = missing.is_empty() && kinds.iter().all(|kind| *kind != CoreKind::Unknown);
+    (kinds, resolved, source)
+}
+
+fn letter_summary(letters: &BTreeMap<u8, CoreKind>) -> String {
+    if letters.is_empty() {
+        return "none".to_string();
+    }
+    letters
+        .iter()
+        .map(|(letter, kind)| format!("{}={}", char::from(*letter), kind.short()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn tier_summary(tiers: &[PerfTier]) -> String {
+    if tiers.is_empty() {
+        return "hw.perflevel unavailable".to_string();
+    }
+    tiers
+        .iter()
+        .map(|tier| {
+            let name = if tier.name.is_empty() {
+                "?"
+            } else {
+                tier.name.as_str()
+            };
+            match tier.kind {
+                Some(kind) => format!("{}={}({})", name, tier.count, kind.short()),
+                None => format!("{}={}", name, tier.count),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn io_cpu_nodes() -> (Vec<CpuNode>, String) {
+    let mut notes = Vec::new();
+    if let Some(entry) = entry_from_path(c"IODeviceTree:/cpus") {
+        let nodes = cpu_nodes_under(entry, c"IODeviceTree");
         let _ = IOObjectRelease(entry);
+        if !nodes.is_empty() {
+            return (nodes, "IODeviceTree:/cpus".to_string());
+        }
+        notes.push("IODeviceTree:/cpus has no cpuN children".to_string());
+    } else {
+        notes.push("IODeviceTree:/cpus not found".to_string());
+    }
+
+    let nodes = service_cpu_nodes(c"AppleARMPE");
+    if !nodes.is_empty() {
+        return (nodes, "AppleARMPE cpuN children".to_string());
+    }
+    notes.push("AppleARMPE has no cpuN children".to_string());
+
+    let nodes = platform_cpu_nodes();
+    if !nodes.is_empty() {
+        return (nodes, "IOPlatformDevice cpuN services".to_string());
+    }
+    notes.push("IOPlatformDevice has no cpuN services".to_string());
+    (Vec::new(), notes.join("; "))
+}
+
+fn entry_from_path(path: &CStr) -> Option<u32> {
+    let mut buffer = [0 as libc::c_char; 512];
+    let bytes = path.to_bytes_with_nul();
+    if bytes.len() > buffer.len() {
+        return None;
+    }
+    for (slot, byte) in buffer.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let entry =
+        unsafe { IORegistryEntryFromPath(0, buffer.as_mut_ptr() as *mut [libc::c_char; 512]) };
+    (entry != 0).then_some(entry)
+}
+
+fn plane_ptr(plane: &CStr) -> *mut [libc::c_char; 128] {
+    plane.as_ptr() as *mut [libc::c_char; 128]
+}
+
+fn entry_name(entry: u32) -> Option<String> {
+    let mut buffer = [0 as libc::c_char; 128];
+    let result =
+        unsafe { IORegistryEntryGetName(entry, buffer.as_mut_ptr() as *mut [libc::c_char; 128]) };
+    if result != 0 {
+        return None;
+    }
+    unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_str()
+        .ok()
+        .map(ToOwned::to_owned)
+}
+
+fn cpu_nodes_under(entry: u32, plane: &CStr) -> Vec<CpuNode> {
+    let mut nodes = Vec::new();
+    let mut iterator = 0u32;
+    let result = unsafe { IORegistryEntryGetChildIterator(entry, plane_ptr(plane), &mut iterator) };
+    if result != 0 {
+        return nodes;
+    }
+    loop {
+        let child = IOIteratorNext(iterator);
+        if child == 0 {
+            break;
+        }
+        if let Some(name) = entry_name(child) {
+            if is_cpu_name(&name) {
+                nodes.push(read_cpu_node(child, &name));
+            }
+        }
+        let _ = IOObjectRelease(child);
     }
     let _ = IOObjectRelease(iterator);
-    result
+    nodes
+}
+
+fn service_cpu_nodes(class: &CStr) -> Vec<CpuNode> {
+    let mut nodes = Vec::new();
+    let Some(matching) = (unsafe { IOServiceMatching(class.as_ptr()) }) else {
+        return nodes;
+    };
+    let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
+    let mut services = 0u32;
+    if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut services) } != 0 {
+        return nodes;
+    }
+    loop {
+        let service = IOIteratorNext(services);
+        if service == 0 {
+            break;
+        }
+        nodes.extend(cpu_nodes_under(service, c"IOService"));
+        let _ = IOObjectRelease(service);
+    }
+    let _ = IOObjectRelease(services);
+    nodes
+}
+
+fn platform_cpu_nodes() -> Vec<CpuNode> {
+    let mut nodes = Vec::new();
+    let Some(matching) = (unsafe { IOServiceMatching(c"IOPlatformDevice".as_ptr()) }) else {
+        return nodes;
+    };
+    let matching = unsafe { CFRetained::cast_unchecked::<CFDictionary>(matching) };
+    let mut services = 0u32;
+    if unsafe { IOServiceGetMatchingServices(0, Some(matching), &mut services) } != 0 {
+        return nodes;
+    }
+    loop {
+        let service = IOIteratorNext(services);
+        if service == 0 {
+            break;
+        }
+        if let Some(name) = entry_name(service) {
+            if is_cpu_name(&name) {
+                nodes.push(read_cpu_node(service, &name));
+            }
+        }
+        let _ = IOObjectRelease(service);
+    }
+    let _ = IOObjectRelease(services);
+    nodes
+}
+
+fn is_cpu_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("cpu") else {
+        return false;
+    };
+    let digits = rest.split('@').next().unwrap_or(rest);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn read_cpu_node(entry: u32, name: &str) -> CpuNode {
+    let properties: Vec<(&str, RawProp)> = CPU_PROPERTY_KEYS
+        .iter()
+        .filter_map(|key| {
+            let value = property(entry, key)?;
+            raw_property(&value).map(|value| (*key, value))
+        })
+        .collect();
+    CpuNode::from_properties(name, &properties)
+}
+
+fn raw_property(value: &CFType) -> Option<RawProp> {
+    if let Some(number) = value.downcast_ref::<CFNumber>() {
+        return CFNumber::as_i64(number).map(RawProp::Integer);
+    }
+    if let Some(data) = value.downcast_ref::<CFData>() {
+        return Some(RawProp::Bytes(
+            unsafe { data.as_bytes_unchecked() }.to_vec(),
+        ));
+    }
+    if let Some(text) = value.downcast_ref::<CFString>() {
+        return Some(RawProp::Text(text.to_string()));
+    }
+    None
+}
+
+/// Convert a CPU-time delta into percent-of-one-core, clamped to one core.
+/// Kept separate from sampling so delta math has a synthetic regression test.
+fn cpu_percent_from_delta(delta_ns: u64, elapsed_secs: f64) -> f32 {
+    if elapsed_secs <= 0.0 {
+        return 0.0;
+    }
+    (delta_ns as f64 / 1_000_000_000.0 / elapsed_secs * 100.0).clamp(0.0, 100.0) as f32
 }
 
 fn rate_pair(
@@ -3110,6 +3456,195 @@ fn source_status(id: &str, label: &str, state: SourceState, detail: &str) -> Sou
 }
 
 #[cfg(test)]
+mod core_topology_tests {
+    use super::*;
+
+    fn tier(name: &str, count: usize) -> PerfTier {
+        PerfTier {
+            name: name.to_string(),
+            count,
+            kind: tier_kind(name),
+        }
+    }
+
+    fn count(kinds: &[CoreKind], kind: CoreKind) -> usize {
+        kinds.iter().filter(|candidate| **candidate == kind).count()
+    }
+
+    fn node(name: &str, letter: u8, id: u32) -> CpuNode {
+        CpuNode {
+            name: name.to_string(),
+            cluster_type: Some(letter),
+            logical_cpu_id: Some(id),
+            cpu_id: None,
+            logical_cluster_id: None,
+            cluster_id: None,
+            perflevel: None,
+        }
+    }
+
+    #[test]
+    fn parses_captured_cpu_property_dictionary() {
+        let properties = vec![
+            ("cluster-type", RawProp::Bytes(b"P\0".to_vec())),
+            ("logical-cpu-id", RawProp::Integer(3)),
+            ("cpu-id", RawProp::Bytes(3u32.to_le_bytes().to_vec())),
+            ("logical-cluster-id", RawProp::Integer(1)),
+            ("cluster-id", RawProp::Bytes(1u32.to_le_bytes().to_vec())),
+            ("perflevel", RawProp::Integer(0)),
+        ];
+        let parsed = CpuNode::from_properties("cpu3", &properties);
+        assert_eq!(parsed.cluster_type, Some(b'P'));
+        assert_eq!(parsed.logical_cpu_id, Some(3));
+        assert_eq!(parsed.cpu_id, Some(3));
+        assert_eq!(parsed.logical_cluster_id, Some(1));
+        assert_eq!(parsed.cluster_id, Some(1));
+        assert_eq!(parsed.perflevel, Some(0));
+        assert_eq!(parsed.index(), Some(3));
+    }
+
+    #[test]
+    fn cluster_type_accepts_cfstring_and_skips_quotes() {
+        let properties = vec![("cluster-type", RawProp::Text("\"E\"".to_string()))];
+        let parsed = CpuNode::from_properties("cpu0", &properties);
+        assert_eq!(parsed.cluster_type, Some(b'E'));
+    }
+
+    #[test]
+    fn m1_pro_two_tier_maps_e_and_p_by_logical_id() {
+        let mut nodes = vec![node("cpu0", b'E', 0), node("cpu1", b'E', 1)];
+        for id in 2..10 {
+            nodes.push(node(&format!("cpu{id}"), b'P', id));
+        }
+        let tiers = vec![tier("Performance", 8), tier("Efficiency", 2)];
+        let (kinds, resolved, source) =
+            classify_cpu_nodes(&nodes, 10, &tiers, "IODeviceTree:/cpus");
+        assert!(resolved, "{source}");
+        assert_eq!(&kinds[..2], &[CoreKind::Efficiency, CoreKind::Efficiency]);
+        assert!(kinds[2..].iter().all(|kind| *kind == CoreKind::Performance));
+    }
+
+    #[test]
+    fn m6_three_tier_maps_p_to_super_m_to_performance() {
+        let mut nodes = Vec::new();
+        for id in 0..6 {
+            nodes.push(node(&format!("cpu{id}"), b'E', id));
+        }
+        for id in 6..8 {
+            nodes.push(node(&format!("cpu{id}"), b'P', id));
+        }
+        for id in 8..12 {
+            nodes.push(node(&format!("cpu{id}"), b'M', id));
+        }
+        let tiers = vec![
+            tier("Super", 2),
+            tier("Performance", 4),
+            tier("Efficiency", 6),
+        ];
+        let (kinds, resolved, source) =
+            classify_cpu_nodes(&nodes, 12, &tiers, "IODeviceTree:/cpus");
+        assert!(resolved, "{source}");
+        assert_eq!(count(&kinds, CoreKind::Efficiency), 6);
+        assert_eq!(count(&kinds, CoreKind::Super), 2);
+        assert_eq!(count(&kinds, CoreKind::Performance), 4);
+        assert_eq!(kinds[6], CoreKind::Super);
+        assert_eq!(kinds[8], CoreKind::Performance);
+    }
+
+    #[test]
+    fn m5_two_tier_with_super_names_p_is_super() {
+        let mut nodes = Vec::new();
+        for id in 0..6 {
+            nodes.push(node(&format!("cpu{id}"), b'E', id));
+        }
+        for id in 6..8 {
+            nodes.push(node(&format!("cpu{id}"), b'P', id));
+        }
+        let tiers = vec![tier("Super", 2), tier("Efficiency", 6)];
+        let (kinds, resolved, source) = classify_cpu_nodes(&nodes, 8, &tiers, "IODeviceTree:/cpus");
+        assert!(resolved, "{source}");
+        assert!(kinds[..6].iter().all(|kind| *kind == CoreKind::Efficiency));
+        assert!(kinds[6..].iter().all(|kind| *kind == CoreKind::Super));
+    }
+
+    #[test]
+    fn missing_logical_id_falls_back_to_cpu_name() {
+        let mut parsed = node("cpu7@100", b'P', 7);
+        parsed.logical_cpu_id = None;
+        assert_eq!(parsed.index(), Some(7));
+    }
+
+    #[test]
+    fn unknown_letter_is_reported_not_guessed() {
+        let nodes = vec![
+            node("cpu0", b'E', 0),
+            node("cpu1", b'P', 1),
+            node("cpu2", b'X', 2),
+        ];
+        let tiers = vec![tier("Performance", 1), tier("Efficiency", 1)];
+        let (kinds, resolved, source) = classify_cpu_nodes(&nodes, 3, &tiers, "IODeviceTree:/cpus");
+        assert!(!resolved);
+        assert_eq!(kinds[0], CoreKind::Efficiency);
+        assert_eq!(kinds[1], CoreKind::Performance);
+        assert_eq!(kinds[2], CoreKind::Unknown);
+        assert!(source.contains("unmapped letters: X"), "{source}");
+    }
+
+    #[test]
+    fn no_io_kit_mapping_stays_unknown_with_reason() {
+        let tiers = vec![tier("Performance", 2), tier("Efficiency", 4)];
+        let (kinds, resolved, source) =
+            classify_cpu_nodes(&[], 6, &tiers, "IODeviceTree:/cpus not found");
+        assert!(!resolved);
+        assert!(kinds.iter().all(|kind| *kind == CoreKind::Unknown));
+        assert!(source.contains("IODeviceTree:/cpus not found"), "{source}");
+        assert!(source.contains("Performance=2"), "{source}");
+        assert!(source.contains("missing logical ids"), "{source}");
+    }
+
+    #[test]
+    #[ignore = "reads the live IORegistry; run on Apple Silicon hosts"]
+    fn live_io_registry_topology_is_consistent() {
+        let (nodes, origin) = io_cpu_nodes();
+        println!("origin: {origin}");
+        for node in &nodes {
+            println!("{node:?}");
+        }
+        let ncpu = sysctl_i32(b"hw.ncpu").unwrap_or(0) as usize;
+        assert!(ncpu > 0);
+        assert_eq!(nodes.len(), ncpu, "{origin}");
+        let mut ids: Vec<usize> = nodes.iter().filter_map(CpuNode::index).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids, (0..ncpu).collect::<Vec<_>>());
+
+        let (kinds, resolved, source) = mac_core_kinds(ncpu);
+        println!("kinds: {kinds:?}");
+        println!("source: {source}");
+        assert_eq!(kinds.len(), ncpu);
+        assert!(resolved, "{source}");
+        assert_eq!(kinds.len() - count(&kinds, CoreKind::Unknown), ncpu);
+        assert!(kinds.iter().any(|kind| *kind != CoreKind::Unknown));
+
+        let mut source = MacSystemSource::new();
+        let _ = source.sample();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let sample = source.sample();
+        println!(
+            "SystemSample: kinds={:?} resolved={} source={}",
+            sample.core_kinds, sample.core_kinds_resolved, sample.core_kind_source
+        );
+        assert_eq!(sample.core_kinds.len(), sample.per_core.len());
+        assert!(sample.core_kinds_resolved, "{}", sample.core_kind_source);
+        assert!(
+            sample.core_kind_source.contains("IODeviceTree:/cpus"),
+            "{}",
+            sample.core_kind_source
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -3209,4 +3744,20 @@ mod tests {
         assert!(!sample.cpu_brand.is_empty(), "CPU brand must be readable");
         assert!(sample.uptime_secs > 0, "uptime must be readable");
     }
+
+#[cfg(test)]
+mod cpu_math_tests {
+    use super::cpu_percent_from_delta;
+
+    #[test]
+    fn synthetic_delta_maps_to_expected_percent() {
+        // 250 ms of CPU time over 1 s on one core is 25%.
+        assert!((cpu_percent_from_delta(250_000_000, 1.0) - 25.0).abs() < 0.01);
+        // Two cores busy for 1 s over a 0.5 s interval are clamped at 100%.
+        assert_eq!(cpu_percent_from_delta(2_000_000_000, 0.5), 100.0);
+        // Zero elapsed or zero delta must not produce NaN/Inf.
+        assert_eq!(cpu_percent_from_delta(1_000_000, 0.0), 0.0);
+        assert_eq!(cpu_percent_from_delta(0, 1.0), 0.0);
+    }
+}
 }

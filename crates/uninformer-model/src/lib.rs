@@ -271,6 +271,10 @@ pub struct SystemSample {
     pub cpu_user_percent: f32,
     pub cpu_system_percent: f32,
     pub per_core: Vec<f32>,
+    /// Per-logical-CPU user share (0..100), same order as `per_core`.
+    pub per_core_user: Vec<f32>,
+    /// Per-logical-CPU kernel share (0..100), same order as `per_core`.
+    pub per_core_system: Vec<f32>,
     /// One entry per logical CPU in `per_core` order.
     pub core_kinds: Vec<CoreKind>,
     /// True when the platform reported performance levels for this host.
@@ -321,6 +325,8 @@ pub struct HistoryData {
     pub cpu_user: Vec<f32>,
     pub cpu_system: Vec<f32>,
     pub per_core: Vec<Vec<f32>>,
+    pub per_core_user: Vec<Vec<f32>>,
+    pub per_core_system: Vec<Vec<f32>>,
     pub mem: Vec<f32>,
     pub disk_read: Vec<f32>,
     pub disk_write: Vec<f32>,

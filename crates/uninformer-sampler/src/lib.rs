@@ -180,9 +180,17 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                     push(&mut history.cpu_system, sample.cpu_system_percent);
                     while history.per_core.len() < sample.per_core.len() {
                         history.per_core.push(Vec::new());
+                        history.per_core_user.push(Vec::new());
+                        history.per_core_system.push(Vec::new());
                     }
                     for (index, core) in sample.per_core.iter().enumerate() {
                         push(&mut history.per_core[index], *core);
+                        if let Some(value) = sample.per_core_user.get(index) {
+                            push(&mut history.per_core_user[index], *value);
+                        }
+                        if let Some(value) = sample.per_core_system.get(index) {
+                            push(&mut history.per_core_system[index], *value);
+                        }
                     }
                     push(&mut history.mem, memory_percent);
                     push(&mut history.disk_read, sample.disk_read_bps as f32);

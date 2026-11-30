@@ -334,6 +334,8 @@ struct UiSettings {
     process_sort: Option<String>,
     process_sort_desc: bool,
     statistics_rail_width: f32,
+    one_graph_per_cpu: bool,
+    start_page: usize,
     peek_visible: bool,
     peek_height: f32,
     details_summary_height: f32,
@@ -362,6 +364,8 @@ impl Default for UiSettings {
             process_sort: Some("cpu".to_string()),
             process_sort_desc: true,
             statistics_rail_width: 132.0,
+            one_graph_per_cpu: false,
+            start_page: 0,
             peek_visible: false,
             peek_height: 190.0,
             details_summary_height: 132.0,
@@ -531,6 +535,8 @@ fn load_settings() -> UiSettings {
                     .map(str::to_string)
                     .collect();
             }
+            "one_graph_per_cpu" => settings.one_graph_per_cpu = value.trim() == "true",
+            "start_page" => settings.start_page = value.trim().parse().unwrap_or(0).min(2),
             "statistics_rail_width" => {
                 settings.statistics_rail_width = value
                     .trim()
@@ -608,6 +614,11 @@ fn save_settings(settings: &UiSettings) {
         settings.statistics_rail_width
     ));
     contents.push_str(&format!(
+        "one_graph_per_cpu={}\n",
+        if settings.one_graph_per_cpu { "true" } else { "false" }
+    ));
+    contents.push_str(&format!("start_page={}\n", settings.start_page));
+    contents.push_str(&format!(
         "peek_visible={}\n",
         if settings.peek_visible { "true" } else { "false" }
     ));
@@ -684,6 +695,7 @@ struct Shell {
     tree_mode: bool,
     view_menu_open: bool,
     columns_open: bool,
+    settings_tab: usize,
     confirm: Option<ConfirmState>,
     resize_start: Option<f32>,
     peek_open: bool,
@@ -829,13 +841,14 @@ impl Shell {
             tree_mode: initial_settings.tree_mode,
             view_menu_open: false,
             columns_open: false,
+            settings_tab: 0,
             confirm: None,
             resize_start: None,
             peek_open: initial_settings.peek_visible,
             peek_height: initial_settings.peek_height,
             column_search,
             _column_search_sub,
-            page: 0,
+            page: initial_settings.start_page.min(MAIN_PAGES.len() - 1),
             sort_column: 2,
             sort_desc: true,
             filter: String::new(),
@@ -873,8 +886,10 @@ impl Shell {
         if auto_monitor {
             shell.open_monitor(cx);
         }
-        if std::env::var("UNINFORMER_DEMO_PANEL").as_deref() == Ok("columns") {
-            shell.columns_open = true;
+        match std::env::var("UNINFORMER_DEMO_PANEL").ok().as_deref() {
+            Some("columns") => shell.columns_open = true,
+            Some("settings") => shell.settings_open = true,
+            _ => {}
         }
         shell
     }
@@ -1187,7 +1202,7 @@ impl Shell {
             )
             .child(
                 Button::new("tree-mode")
-                    .label(if self.tree_mode { "Tree" } else { "List" })
+                    .label(if self.tree_mode { "Tree mode" } else { "List mode" })
                     .icon(if self.tree_mode { IconName::ListTree } else { IconName::List })
                     .compact()
                     .ghost()
@@ -1206,6 +1221,18 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.columns_open = true;
                         this.view_menu_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("settings")
+                    .label("Settings")
+                    .icon(IconName::Settings)
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = true;
+                        this.settings_tab = 0;
                         cx.notify();
                     })),
             )
@@ -1780,6 +1807,11 @@ impl Shell {
             }
             "p" if event.keystroke.modifiers.platform => {
                 self.toggle_pause(cx);
+            }
+            "," if event.keystroke.modifiers.platform => {
+                self.settings_open = true;
+                self.view_menu_open = false;
+                cx.notify();
             }
             "+" | "=" if event.keystroke.modifiers.platform || event.keystroke.modifiers.control => {
                 self.fit_all();
@@ -3793,7 +3825,7 @@ impl Shell {
                 .px_3()
                 .text_size(px(11.0))
                 .text_color(theme.muted_foreground)
-                .child("Select a process to inspect it here. Drag the splitter to resize.")
+                .child("No process selected")
                 .into_any_element()
         };
         div()
@@ -3838,6 +3870,15 @@ impl Shell {
                 |this, cx| {
                     this.peek_open = !this.peek_open;
                     this.persist_layout();
+                    cx.notify();
+                },
+            ),
+            (
+                "view-settings",
+                "Settings…".to_string(),
+                |this, cx| {
+                    this.settings_open = true;
+                    this.view_menu_open = false;
                     cx.notify();
                 },
             ),
@@ -4135,124 +4176,325 @@ impl Shell {
 
     fn settings_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().colors;
-        let mut content = div().flex().flex_col().gap_3();
-        content = content.child(section_label("Appearance", theme));
-        let mut appearance_row = div().flex().flex_row().gap_2();
-        for mode in [AppearanceMode::System, AppearanceMode::Light, AppearanceMode::Dark] {
-            appearance_row = appearance_row.child(
-                Button::new(mode.label())
-                    .label(mode.label())
-                    .compact()
+        let tabs = ["General", "Appearance", "Tray", "Columns", "Charts", "Statistics", "About"];
+        let mut sidebar = div().flex().flex_col().gap_1().w(px(150.0)).flex_shrink_0();
+        for (index, label) in tabs.iter().enumerate() {
+            let active = index == self.settings_tab;
+            sidebar = sidebar.child(
+                div()
+                    .id(ElementId::Name(format!("settings-tab-{index}").into()))
+                    .h(px(28.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(3.0))
+                    .text_size(px(12.0))
+                    .when(active, |this| {
+                        this.bg(theme.accent.opacity(0.22))
+                            .text_color(theme.foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |this| this.text_color(theme.muted_foreground))
+                    .child(label.to_string())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_appearance(mode, cx);
+                        this.settings_tab = index;
+                        cx.notify();
                     })),
             );
         }
-        content = content.child(appearance_row);
-        content = content.child(section_label("Tray items", theme));
-        content = content.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(theme.muted_foreground)
-                .child("Each enabled metric owns its own status item; order is the menu-bar order."),
-        );
-        let mut tray_list = div()
-            .id("tray-item-list")
+        let mut content = div()
+            .id("settings-content")
+            .flex_1()
+            .min_w(px(0.0))
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .pl_4()
             .flex()
             .flex_col()
-            .gap_1()
-            .max_h(px(230.0))
-            .overflow_y_scroll();
-        for metric in TrayMetric::ALL {
-            let position = self
-                .tray_items
-                .iter()
-                .position(|item| item.metric == metric);
-            let enabled = position.is_some();
-            let mode = position.map(|index| self.tray_items[index].mode);
-            let metric_id = metric;
-            let mode_label = mode.map(TrayDisplayMode::label).unwrap_or("Off");
-            tray_list = tray_list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(26.0))
-                    .child(div().w(px(78.0)).child(metric.label()))
-                    .child(
-                        Button::new(ElementId::Name(
-                            format!("tray-toggle-{}", metric.key()).into(),
-                        ))
-                        .label(if enabled { "On" } else { "Off" })
-                        .compact()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_tray_metric(metric_id, cx);
+            .gap_3();
+        match self.settings_tab {
+            0 => {
+                content = content.child(section_label("Default view", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-tree")
+                                .label("Tree")
+                                .compact()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tree_mode = true;
+                                    this.process.set_tree_mode(true);
+                                    this.persist_layout();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-flat")
+                                .label("Flat list")
+                                .compact()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tree_mode = false;
+                                    this.process.set_tree_mode(false);
+                                    this.persist_layout();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                content = content.child(section_label("Start page", theme));
+                let mut pages = div().flex().flex_row().gap_2();
+                for (index, page) in MAIN_PAGES.iter().enumerate() {
+                    pages = pages.child(
+                        Button::new(ElementId::Name(format!("settings-page-{index}").into()))
+                            .label(page.label)
+                            .compact()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.page = index;
+                                update_ui_settings(|settings| settings.start_page = index);
+                                cx.notify();
+                            })),
+                    );
+                }
+                content = content.child(pages);
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "Current: {} · tree={}",
+                            MAIN_PAGES[self.page].label,
+                            if self.tree_mode { "on" } else { "off" },
+                        )),
+                );
+            }
+            1 => {
+                content = content.child(section_label("Appearance", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .children([AppearanceMode::System, AppearanceMode::Light, AppearanceMode::Dark].into_iter().map(|mode| {
+                            Button::new(ElementId::Name(format!("settings-appearance-{}", mode.label()).into()))
+                                .label(mode.label())
+                                .compact()
+                                .on_click(cx.listener(move |this, _, _, cx| this.set_appearance(mode, cx)))
                         })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(
-                            format!("tray-mode-{}", metric.key()).into(),
-                        ))
-                        .label(mode_label)
+                );
+                content = content.child(
+                    Button::new("settings-reset-appearance")
+                        .label("Reset to System")
                         .compact()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if enabled {
-                                this.cycle_tray_mode(metric_id, cx);
-                            }
+                        .on_click(cx.listener(|this, _, _, cx| this.set_appearance(AppearanceMode::System, cx))),
+                );
+            }
+            2 => {
+                content = content.child(section_label("Status items", theme));
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("Each enabled metric owns its own menu-bar item; order is menu-bar order."),
+                );
+                for metric in TrayMetric::ALL {
+                    let position = self.tray_items.iter().position(|item| item.metric == metric);
+                    let enabled = position.is_some();
+                    let mode = position.map(|index| self.tray_items[index].mode);
+                    let metric_id = metric;
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .h(px(26.0))
+                            .child(div().w(px(78.0)).child(metric.label()))
+                            .child(
+                                Button::new(ElementId::Name(format!("settings-tray-toggle-{}", metric.key()).into()))
+                                    .label(if enabled { "On" } else { "Off" })
+                                    .compact()
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_tray_metric(metric_id, cx))),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("settings-tray-mode-{}", metric.key()).into()))
+                                    .label(mode.map(TrayDisplayMode::label).unwrap_or("Off"))
+                                    .compact()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if enabled {
+                                            this.cycle_tray_mode(metric_id, cx);
+                                        }
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new(ElementId::Name(format!("settings-tray-up-{}", metric.key()).into()))
+                                    .label("↑")
+                                    .compact()
+                                    .on_click(cx.listener(move |this, _, _, cx| this.move_tray_metric(metric_id, -1, cx))),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(format!("settings-tray-down-{}", metric.key()).into()))
+                                    .label("↓")
+                                    .compact()
+                                    .on_click(cx.listener(move |this, _, _, cx| this.move_tray_metric(metric_id, 1, cx))),
+                            ),
+                    );
+                }
+            }
+            3 => {
+                content = content.child(section_label("Process columns", theme));
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} visible · order and widths persist", self.process_columns.visible.len())),
+                );
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-choose-columns")
+                                .label("Choose columns…")
+                                .compact()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_open = false;
+                                    this.columns_open = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-reset-columns")
+                                .label("Reset defaults")
+                                .compact()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.process_columns = ProcessColumnState::default();
+                                    this.persist_layout();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            4 => {
+                content = content.child(section_label("Chart time range", theme));
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .children(CHART_RANGE_OPTIONS.into_iter().map(|(seconds, label)| {
+                            Button::new(ElementId::Name(format!("settings-range-{seconds}").into()))
+                                .label(label)
+                                .compact()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    update_ui_settings(|settings| {
+                                        settings.chart_range = seconds;
+                                        settings.statistics_range = seconds;
+                                        settings.details_range = seconds;
+                                    });
+                                    cx.notify();
+                                }))
                         })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new(ElementId::Name(
-                            format!("tray-up-{}", metric.key()).into(),
-                        ))
-                        .label("↑")
+                );
+                content = content.child(
+                    Button::new("settings-reset-charts")
+                        .label("Reset to 5m")
                         .compact()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_tray_metric(metric_id, -1, cx);
+                        .on_click(cx.listener(|_this, _, _, cx| {
+                            update_ui_settings(|settings| {
+                                settings.chart_range = 300;
+                                settings.statistics_range = 300;
+                                settings.details_range = 300;
+                            });
+                            cx.notify();
                         })),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(
-                            format!("tray-down-{}", metric.key()).into(),
-                        ))
-                        .label("↓")
+                );
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("Gradient fill and legend are currently fixed by the chart spec."),
+                );
+            }
+            5 => {
+                content = content.child(section_label("Statistics", theme));
+                let enabled = self.one_graph_per_cpu_value();
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-one-graph")
+                                .label(if enabled { "On" } else { "Off" })
+                                .compact()
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    update_ui_settings(|settings| {
+                                        settings.one_graph_per_cpu = !settings.one_graph_per_cpu;
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child("Show one graph per CPU (CPU section)"),
+                );
+                content = content.child(
+                    Button::new("settings-reset-statistics")
+                        .label("Reset rail width and per-CPU view")
                         .compact()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_tray_metric(metric_id, 1, cx);
+                        .on_click(cx.listener(|_this, _, _, cx| {
+                            update_ui_settings(|settings| {
+                                settings.statistics_rail_width = 132.0;
+                                settings.one_graph_per_cpu = false;
+                            });
+                            cx.notify();
                         })),
-                    ),
-            );
+                );
+            }
+            _ => {
+                content = content.child(section_label("Unix Informer", theme));
+                content = content.child(
+                    div()
+                        .text_size(px(12.0))
+                        .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                );
+                let caps = self.stores.caps.load_full();
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} · {}", caps.helper_label(), caps.helper_detail)),
+                );
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("Command line: uninformer --install-helper / --uninstall-helper / --helper-status"),
+                );
+            }
         }
-        content = content.child(tray_list);
-        content = content.child(section_label("Capabilities", theme));
-        let caps = self.stores.caps.load_full();
-        content = content.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.muted_foreground)
-                .child(format!("{} · {}", caps.helper_label(), caps.helper_detail)),
-        );
-        content = content.child(
-            Button::new("open-rules")
-                .label("Highlight rules")
-                .compact()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    this.rules_open = true;
-                    cx.notify();
-                })),
-        );
+        let body = div()
+            .flex()
+            .flex_row()
+            .gap_3()
+            .child(sidebar)
+            .child(content);
         modal_panel(
             "Settings",
-            content.into_any_element(),
+            body.into_any_element(),
             cx,
             |this| this.settings_open = false,
-            Some(620.0),
+            Some(860.0),
             true,
             self.focus_handle.clone(),
         )
+    }
+
+    fn one_graph_per_cpu_value(&self) -> bool {
+        load_settings().one_graph_per_cpu
     }
 
     fn run_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -4352,6 +4594,7 @@ fn modal_panel(
                 .flex()
                 .flex_col()
                 .bg(theme.background)
+                .text_color(theme.foreground)
                 .border_1()
                 .border_color(theme.border)
                 .rounded(px(6.0))
@@ -5061,7 +5304,13 @@ impl DetailsView {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                if this.update(&mut *cx, |_this, cx| cx.notify()).is_err() {
+                if this.update(&mut *cx, |this, cx| {
+                    let settings = load_settings();
+                    this.charts.range = settings.details_range;
+                    cx.notify();
+                })
+                .is_err()
+                {
                     break;
                 }
                 let _ = cx.update(|window, cx| {
@@ -5892,6 +6141,7 @@ struct MonitorView {
     focus_index: usize,
     item_ids: Vec<String>,
     rail_width: f32,
+    one_graph_per_cpu: bool,
     gpu_history: HashMap<String, VecDeque<f32>>,
     network_history: HashMap<String, VecDeque<(f32, f32)>>,
     disk_history: HashMap<String, VecDeque<(f32, f32)>>,
@@ -5946,7 +6196,13 @@ impl MonitorView {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                if this.update(&mut *cx, |_this, cx| cx.notify()).is_err() {
+                if this.update(&mut *cx, |this, cx| {
+                    let settings = load_settings();
+                    this.charts.range = settings.details_range;
+                    cx.notify();
+                })
+                .is_err()
+                {
                     break;
                 }
                 let _ = cx.update(|window, cx| {
@@ -5975,6 +6231,7 @@ impl MonitorView {
             focus_index: 0,
             item_ids: Vec::new(),
             rail_width: settings.statistics_rail_width,
+            one_graph_per_cpu: settings.one_graph_per_cpu,
             gpu_history: HashMap::new(),
             network_history: HashMap::new(),
             disk_history: HashMap::new(),
@@ -6265,10 +6522,15 @@ impl MonitorView {
                 .border_b_1()
                 .border_color(theme.border)
                 .when(selected, |this| {
-                    this.bg(theme.accent.opacity(0.18))
-                        .border_color(theme.border)
+                    this.bg(theme.accent.opacity(0.42))
+                        .border_1()
+                        .border_color(theme.accent)
                 })
-                .when(focused && !selected, |this| this.border_1().border_color(theme.accent))
+                .when(focused && !selected, |this| {
+                    this.bg(theme.accent.opacity(0.12))
+                        .border_1()
+                        .border_color(theme.accent)
+                })
                 .when(selected, |this| {
                     this.child(
                         div()
@@ -6276,7 +6538,7 @@ impl MonitorView {
                             .left(px(0.0))
                             .top(px(0.0))
                             .bottom(px(0.0))
-                            .w(px(3.0))
+                            .w(px(5.0))
                             .bg(theme.accent),
                     )
                 })
@@ -6297,7 +6559,7 @@ impl MonitorView {
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if selected { theme.foreground } else { theme.foreground })
+                                .text_color(if selected { theme.accent } else { theme.foreground })
                                 .whitespace_nowrap()
                                 .child(short_rail_title(&item.title)),
                         )
@@ -6337,7 +6599,75 @@ impl MonitorView {
                 .child("Back")
                 .on_click(cx.listener(|this, _, _, cx| this.back_to_summary(cx))),
         );
-        let chart = if active.series.is_empty() {
+        let one_graph = self.one_graph_per_cpu;
+        let cpu_section = active.id == "cpu";
+        let chart = if cpu_section && one_graph {
+            let system = self.stores.system.load_full();
+            let sample = &system.sample;
+            let history = self.stores.history.load_full();
+            let range = self.charts.range;
+            let palette = chart_palette(cx.theme().is_dark());
+            let mut cores = Vec::new();
+            for index in 0..sample.per_core.len() {
+                let kind = sample
+                    .core_kinds
+                    .get(index)
+                    .copied()
+                    .unwrap_or(CoreKind::Unknown);
+                let user = history
+                    .per_core_user
+                    .get(index)
+                    .map(|values| slice_last(values, range))
+                    .unwrap_or_default();
+                let kernel = history
+                    .per_core_system
+                    .get(index)
+                    .map(|values| slice_last(values, range))
+                    .unwrap_or_default();
+                let percent = sample.per_core.get(index).copied().unwrap_or(0.0);
+                cores.push((
+                    format!("CPU {index} · {} · {percent:.1}%", kind.short()),
+                    kernel,
+                    user,
+                ));
+            }
+            let mut grid = div()
+                .id("cpu-per-core-grid")
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll();
+            for (index, (title, kernel, user)) in cores.into_iter().enumerate() {
+                grid = grid.child(chart_element_sized(
+                    self,
+                    cx,
+                    &format!("cpu-core-{index}"),
+                    &title,
+                    vec![
+                        ChartSeries {
+                            name: "Kernel".into(),
+                            values: kernel,
+                            color: palette.kernel,
+                        },
+                        ChartSeries {
+                            name: "User".into(),
+                            values: user,
+                            color: palette.user,
+                        },
+                    ],
+                    true,
+                    "%",
+                    true,
+                    140.0,
+                    false,
+                    true,
+                ));
+            }
+            grid.into_any_element()
+        } else if active.series.is_empty() {
             div()
                 .flex_1()
                 .min_h(px(160.0))
@@ -6365,7 +6695,17 @@ impl MonitorView {
                 active.stacked,
             )
         };
-        let mut details = div().flex().flex_col().gap_1().p_2();
+        let mut details = div()
+            .id("stats-details")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .flex_1()
+            .min_h(px(120.0))
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(theme.border);
         for (label, value) in &active.details {
             details = details.child(
                 div()
@@ -6434,14 +6774,60 @@ impl MonitorView {
                     .p_2()
                     .gap_2()
                     .child(chart)
-                    .when(active.id == "cpu", |this| {
+                    .when(cpu_section && !one_graph, |this| {
                         this.child(per_core_strip(
                             &self.stores.system.load_full().sample,
                             theme,
                             cx,
                         ))
                     })
-                    .child(details),
+                    .child(details)
+                    .when(cpu_section, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .id("one-graph-per-cpu")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(2.0))
+                                                .border_1()
+                                                .border_color(if one_graph {
+                                                    theme.accent
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .when(one_graph, |this| this.bg(theme.accent))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.background)
+                                                .child(if one_graph { "✓" } else { "" }),
+                                        )
+                                        .child("Show one graph per CPU")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.one_graph_per_cpu = !this.one_graph_per_cpu;
+                                            update_ui_settings(|settings| {
+                                                settings.one_graph_per_cpu = this.one_graph_per_cpu;
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             );
         row.into_any_element()
     }
@@ -6550,6 +6936,13 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
                     view.stores.processes.load_full().process_count()
                 ),
             ),
+            ("CPU model".into(), sample.cpu_brand.clone()),
+            ("Uptime".into(), format_uptime(sample.uptime_secs)),
+            ("Context switches".into(), "Unavailable (no system-wide sample source)".into()),
+            ("Interrupts / DPCs".into(), "Unavailable (POSIX has no DPC accounting)".into()),
+            ("System calls".into(), "Unavailable (no system-wide syscall counter)".into()),
+            ("Sockets / packages".into(), "Unavailable (topology API not sampled)".into()),
+            ("Cache sizes".into(), "Unavailable (not in SystemSample; sysctl hw.perfcache*)".into()),
         ],
         unavailable: None,
     });
@@ -6566,7 +6959,13 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             ("Used".into(), format_bytes(sample.mem_used)),
             ("Available".into(), format_bytes(sample.mem_total.saturating_sub(sample.mem_used))),
             ("Swap used".into(), format_bytes(sample.swap_used)),
+            ("Swap total".into(), format_bytes(sample.swap_total)),
             ("Total".into(), format_bytes(sample.mem_total)),
+            ("Wired".into(), "Unavailable (not in SystemSample)".into()),
+            ("Active / inactive".into(), "Unavailable (not in SystemSample)".into()),
+            ("Compressed".into(), "Unavailable (not in SystemSample)".into()),
+            ("Memory pressure".into(), "Unavailable (macOS pressure API not sampled)".into()),
+            ("Hardware".into(), format!("{} · {} logical CPUs", sample.cpu_brand, sample.per_core.len())),
         ],
         unavailable: None,
     });
@@ -6583,10 +6982,26 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         percent: false,
         suffix: " B/s",
         stacked: true,
-        details: vec![
-            ("Read".into(), format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64)),
-            ("Write".into(), format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64)),
-        ],
+        details: view
+            .stores
+            .disks
+            .load_full()
+            .disks
+            .iter()
+            .map(|disk| {
+                (
+                    format!("Volume {}", field_or_reason(&disk.mount)),
+                    format!(
+                        "{} · {} / {} · R {} · W {}",
+                        field_or_reason(&disk.filesystem),
+                        format_byte_field(&disk.used_bytes),
+                        format_byte_field(&disk.total_bytes),
+                        format_rate_field(&disk.read_bps),
+                        format_rate_field(&disk.write_bps),
+                    ),
+                )
+            })
+            .collect::<Vec<_>>(),
         unavailable: None,
     });
     let gpus = view.stores.gpus.load_full();
@@ -6620,81 +7035,71 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
         });
     }
     let disks = view.stores.disks.load_full();
-    for disk in &disks.disks {
-        let history = view.disk_history.get(&disk.device).cloned().unwrap_or_default();
-        let read = history.iter().map(|(read, _)| *read).collect::<Vec<_>>();
-        let write = history.iter().map(|(_, write)| *write).collect::<Vec<_>>();
-        let (series, unavailable) = if read.len() >= 2 {
-            let series = vec![
-                ChartSeries { name: "Read".into(), values: slice_last(&read, range).clone(), color: palette.io_read },
-                ChartSeries { name: "Write".into(), values: slice_last(&write, range).clone(), color: palette.io_write },
-            ];
-            (series, None)
-        } else {
+    let disk_read = history_slice(&history.disk_read, range);
+    let disk_write = history_slice(&history.disk_write, range);
+    let disk_details = disks
+        .disks
+        .iter()
+        .map(|disk| {
             (
-                Vec::new(),
-                Some(
-                    disk.read_bps
-                        .reason()
-                        .unwrap_or("I/O history is not available")
-                        .to_string(),
+                format!(
+                    "{} · {}",
+                    field_or_reason(&disk.mount),
+                    disk.device.clone()
+                ),
+                format!(
+                    "{} · {} / {} · R {} · W {}",
+                    field_or_reason(&disk.filesystem),
+                    format_byte_field(&disk.used_bytes),
+                    format_byte_field(&disk.total_bytes),
+                    format_rate_field(&disk.read_bps),
+                    format_rate_field(&disk.write_bps),
                 ),
             )
-        };
-        items.push(StatsItem {
-            id: format!("disk:{}", disk.device),
-            title: format!("Disk · {}", disk.device),
-            subtitle: field_or_reason(&disk.mount),
-            series,
-            percent: false,
-            suffix: " B/s",
-            stacked: true,
-            details: vec![
-                ("Mount".into(), field_or_reason(&disk.mount)),
-                ("Filesystem".into(), field_or_reason(&disk.filesystem)),
-                ("Size".into(), format_byte_field(&disk.total_bytes)),
-                ("Free".into(), format_byte_field(&disk.free_bytes)),
-                ("Read".into(), format_rate_field(&disk.read_bps)),
-                ("Write".into(), format_rate_field(&disk.write_bps)),
-                ("SMART".into(), field_or_reason(&disk.smart)),
-            ],
-            unavailable,
-        });
-    }
+        })
+        .collect::<Vec<_>>();
+    let mut disk_items = disk_details;
+    disk_items.push((
+        "Read / write now".into(),
+        format!(
+            "R {} · W {}",
+            format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64),
+            format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64)
+        ),
+    ));
+    disk_items.push((
+        "Volumes".into(),
+        format!("{} mounted volumes", disks.disks.len()),
+    ));
+    items.push(StatsItem {
+        id: "disk".to_string(),
+        title: "Disk".to_string(),
+        subtitle: format!(
+            "R {} · W {} · {} volumes",
+            format_rate(history.disk_read.last().copied().unwrap_or(0.0) as f64),
+            format_rate(history.disk_write.last().copied().unwrap_or(0.0) as f64),
+            disks.disks.len()
+        ),
+        series: vec![
+            ChartSeries { name: "Read".into(), values: disk_read, color: palette.io_read },
+            ChartSeries { name: "Write".into(), values: disk_write, color: palette.io_write },
+        ],
+        percent: false,
+        suffix: " B/s",
+        stacked: true,
+        details: disk_items,
+        unavailable: None,
+    });
     let network = view.stores.network.load_full();
-    for interface in &network.interfaces {
-        if interface.loopback {
-            continue;
+    if network.sampled_at != view.last_network_sample && network.sampled_at.is_some() {
+        view.last_network_sample = network.sampled_at;
+        for interface in &network.interfaces {
+            let history = view.network_history.entry(interface.name.clone()).or_default();
+            history.push_back((interface.rx_bps as f32, interface.tx_bps as f32));
+            while history.len() > 3600 {
+                history.pop_front();
+            }
         }
-        let history = view.network_history.get(&interface.name).cloned().unwrap_or_default();
-        let rx = history.iter().map(|(rx, _)| *rx).collect::<Vec<_>>();
-        let tx = history.iter().map(|(_, tx)| *tx).collect::<Vec<_>>();
-        let mini = if rx.len() >= 2 {
-            vec![
-                ChartSeries { name: "Receive".into(), values: slice_last(&rx, range).clone(), color: palette.net_rx },
-                ChartSeries { name: "Send".into(), values: slice_last(&tx, range).clone(), color: palette.net_tx },
-            ]
-        } else {
-            Vec::new()
-        };
-        items.push(StatsItem {
-            id: format!("net:{}", interface.name),
-            title: format!("Network · {}", interface.name),
-            subtitle: format!("{} down · {} up", format_rate(interface.rx_bps), format_rate(interface.tx_bps)),
-            series: mini.clone(),
-            percent: false,
-            suffix: " B/s",
-            stacked: true,
-            details: vec![
-                ("State".into(), if interface.up { "Up".into() } else { "Down".into() }),
-                ("Addresses".into(), interface.addresses.join(", ")),
-                ("Received".into(), format_bytes(interface.rx_bytes)),
-                ("Sent".into(), format_bytes(interface.tx_bytes)),
-                ("Receive rate".into(), format_rate(interface.rx_bps)),
-                ("Send rate".into(), format_rate(interface.tx_bps)),
-            ],
-            unavailable: None,
-        });
     }
     let sensors = view.stores.sensors.load_full();
     items.push(StatsItem {
