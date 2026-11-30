@@ -9,15 +9,14 @@ use std::time::Instant;
 use uninformer_model::{
     ArchInfo, CapabilitySet, DiskRecord, DiskSnapshot, EnvVar, FieldState, GpuRecord, GpuSnapshot,
     HandleRecord, HardwareNode, MemoryRegion, ModuleRecord, NetworkFlow, NetworkInterface,
-    CoreKind, NetworkSnapshot, ProcessAction, ProcessDetails, ProcessKey, ProcessRecord,
-    ProcessState,
-    SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot, SignatureInfo, SourceKeyValue,
-    SourceState, SourceStatus, SystemSample, ThreadRecord, ACTION_KILL, ACTION_PRIORITY,
-    ACTION_RESUME, ACTION_SUSPEND,
+    CoreKind, NetworkSnapshot, NpuRecord, NpuSnapshot, ProcessAction, ProcessDetails, ProcessKey,
+    ProcessRecord, ProcessState, SensorRecord, SensorSnapshot, ServiceRecord, ServiceSnapshot,
+    SignatureInfo, SourceKeyValue, SourceState, SourceStatus, SystemSample, ThreadRecord,
+    ACTION_KILL, ACTION_PRIORITY, ACTION_RESUME, ACTION_SUSPEND,
 };
 use uninformer_platform::{
-    DiskSource, GpuSource, NetworkSource, Platform, ProcessSource, SensorSource, ServiceSource,
-    SystemSource,
+    DiskSource, GpuSource, NetworkSource, NpuSource, Platform, ProcessSource, SensorSource,
+    ServiceSource, SystemSource,
 };
 
 use crate::parsers::{
@@ -119,6 +118,10 @@ impl Platform for LinuxPlatform {
 
     fn sensor_source(&self) -> Box<dyn SensorSource> {
         Box::new(LinuxSensorSource::new())
+    }
+
+    fn npu_source(&self) -> Box<dyn NpuSource> {
+        Box::new(LinuxNpuSource::new())
     }
 }
 
@@ -1036,6 +1039,8 @@ impl SystemSource for LinuxSystemSource {
             gpu_mem_total,
             battery_percent: battery.map(|b| b.0),
             battery_charging: battery.map(|b| b.1),
+            system_power_watts: None,
+            npu: None,
         }
     }
 }
@@ -1367,7 +1372,16 @@ fn collect_interfaces(
         let if_flags = flags.get(&name).copied().unwrap_or(0);
         out.push(NetworkInterface {
             name: name.clone(),
+            kind: if name == "lo" { "Loopback".to_string() } else if name.starts_with("wl") { "Wi-Fi".to_string() } else if name.starts_with("tun") || name.starts_with("tap") { "VPN / tunnel".to_string() } else { "Ethernet".to_string() },
             addresses: addresses.remove(&name).unwrap_or_default(),
+            mac: FieldState::Unavailable("MAC address is not read from sysfs yet".to_string()),
+            mtu: 0,
+            link_speed_mbps: None,
+            media: FieldState::Unavailable("Interface media is not read from sysfs yet".to_string()),
+            rx_errors: 0,
+            tx_errors: 0,
+            drops: 0,
+            collisions: 0,
             up: if_flags & libc::IFF_UP as u32 != 0,
             loopback: if_flags & libc::IFF_LOOPBACK as u32 != 0,
             rx_bytes,
@@ -2035,6 +2049,10 @@ impl DiskSource for LinuxDiskSource {
                 model: model.map(FieldState::Value).unwrap_or_else(|| {
                     FieldState::Unavailable("block model is not exposed in sysfs".to_string())
                 }),
+                media: FieldState::Value(if name.contains("nvme") { "NVMe".to_string() } else { "block device".to_string() }),
+                interconnect: FieldState::Unavailable("block interconnect is not exposed in sysfs".to_string()),
+                internal: None,
+                removable: None,
                 smart: FieldState::Unavailable(
                     "SMART requires the privileged helper (not enabled on this host)".to_string(),
                 ),
@@ -2115,6 +2133,199 @@ fn statvfs(path: &str) -> Option<(u64, u64)> {
 
 // ── GPU source ─────────────────────────────────────────────────────────────
 
+struct LinuxNpuSource {
+    previous: Option<Instant>,
+}
+
+impl LinuxNpuSource {
+    fn new() -> Self {
+        Self { previous: None }
+    }
+}
+
+impl NpuSource for LinuxNpuSource {
+    fn sample(&mut self) -> NpuSnapshot {
+        let now = Instant::now();
+        let _ = self.previous.replace(now);
+        let mut devices = Vec::new();
+        let mut sources = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/sys/class/accel") else {
+            return NpuSnapshot {
+                generation: 0,
+                sampled_at: Some(now),
+                devices,
+                sources: vec![SourceStatus {
+                    id: "accel".to_string(),
+                    label: "/sys/class/accel".to_string(),
+                    state: SourceState::Unsupported,
+                    detail: "No kernel accel class is present".to_string(),
+                }],
+                unavailable: Some("No NPU accelerator is exposed under /sys/class/accel".to_string()),
+            };
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("accel") {
+                continue;
+            }
+            let device = std::fs::canonicalize(path.join("device")).unwrap_or(path.clone());
+            let label = first_text(&[
+                device.join("name"),
+                device.join("model"),
+                device.join("product_name"),
+            ])
+            .unwrap_or_else(|| name.clone());
+            let vendor_raw = first_text(&[device.join("vendor"), device.join("vendor_name")]);
+            let vendor = vendor_raw
+                .as_deref()
+                .map(|value| match value.to_ascii_lowercase().as_str() {
+                    "0x8086" | "intel" => "Intel".to_string(),
+                    "0x1022" | "amd" => "AMD".to_string(),
+                    "0x1d87" | "rockchip" => "Rockchip".to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| "Unknown".to_string());
+            let cores = first_u64(&[
+                device.join("npu_cores"),
+                device.join("num_cores"),
+                device.join("core_count"),
+                device.join("cores"),
+            ])
+            .map(|value| value as u32);
+            let utilization = first_f64(&[
+                device.join("utilization"),
+                device.join("utilisation"),
+                device.join("busy_percent"),
+                device.join("gpu_busy_percent"),
+            ])
+            .filter(|value| (0.0..=100.0).contains(value));
+            let power = first_u64(&[
+                device.join("power1_input"),
+                device.join("power_input"),
+                device.join("power_uw"),
+            ])
+            .map(|value| value as f64 / 1_000_000.0);
+            let memory = first_u64(&[
+                device.join("memory_total"),
+                device.join("total_memory"),
+                device.join("mem_total"),
+            ]);
+            let temperature = first_u64(&[
+                device.join("temp1_input"),
+                device.join("temperature"),
+            ])
+            .map(|value| value as f64 / 1000.0);
+            let driver = std::fs::read_link(device.join("driver"))
+                .ok()
+                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            let version = read_text(&device.join("driver/module/version"));
+            let mut device_sources = Vec::new();
+            device_sources.push(SourceStatus {
+                id: "sysfs-npu".to_string(),
+                label: "NPU sysfs".to_string(),
+                state: SourceState::Available,
+                detail: format!("{}", device.display()),
+            });
+            if utilization.is_none() {
+                device_sources.push(SourceStatus {
+                    id: "sysfs-npu-utilization".to_string(),
+                    label: "NPU utilization".to_string(),
+                    state: SourceState::Unsupported,
+                    detail: "No utilization file is exposed by this driver".to_string(),
+                });
+            }
+            if power.is_none() {
+                device_sources.push(SourceStatus {
+                    id: "sysfs-npu-power".to_string(),
+                    label: "NPU power".to_string(),
+                    state: SourceState::Unsupported,
+                    detail: "No power file is exposed by this driver".to_string(),
+                });
+            }
+            devices.push(NpuRecord {
+                name: label,
+                vendor,
+                cores,
+                arch: None,
+                utilization_percent: utilization
+                    .map(|value| FieldState::Value(value as f32))
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable(
+                            "No utilization file is exposed by this driver".to_string(),
+                        )
+                    }),
+                power_watts: power
+                    .map(|value| FieldState::Value(value as f32))
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable(
+                            "No power file is exposed by this driver".to_string(),
+                        )
+                    }),
+                memory_bytes: memory
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable(
+                            "No NPU memory counter is exposed by this driver".to_string(),
+                        )
+                    }),
+                temperature_c: temperature
+                    .map(|value| FieldState::Value(value as f32))
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable(
+                            "No NPU temperature file is exposed by this driver".to_string(),
+                        )
+                    }),
+                driver: driver
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("No driver symlink is exposed".to_string())
+                    }),
+                version: version
+                    .map(FieldState::Value)
+                    .unwrap_or_else(|| {
+                        FieldState::Unavailable("Driver version is not exposed".to_string())
+                    }),
+                sources: device_sources,
+            });
+        }
+        sources.push(SourceStatus {
+            id: "accel".to_string(),
+            label: "/sys/class/accel".to_string(),
+            state: if devices.is_empty() { SourceState::Unsupported } else { SourceState::Available },
+            detail: format!("{} accelerator devices", devices.len()),
+        });
+        NpuSnapshot {
+            generation: 0,
+            sampled_at: Some(now),
+            unavailable: devices
+                .is_empty()
+                .then(|| "No NPU accelerator is exposed under /sys/class/accel".to_string()),
+            devices,
+            sources,
+        }
+    }
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn first_text(paths: &[PathBuf]) -> Option<String> {
+    paths.iter().find_map(|path| read_text(path))
+}
+
+fn first_u64(paths: &[PathBuf]) -> Option<u64> {
+    paths.iter().find_map(|path| read_text(path).and_then(|value| value.parse().ok()))
+}
+
+fn first_f64(paths: &[PathBuf]) -> Option<f64> {
+    paths.iter().find_map(|path| read_text(path).and_then(|value| value.parse().ok()))
+}
+
 struct LinuxGpuSource;
 
 impl LinuxGpuSource {
@@ -2151,13 +2362,19 @@ impl GpuSource for LinuxGpuSource {
             adapters.push(GpuRecord {
                 name,
                 adapter: card,
+                cores: None,
                 utilization_percent: utilization,
+                renderer_percent: FieldState::Unavailable("DRM renderer utilization is not exposed".to_string()),
+                tiler_percent: FieldState::Unavailable("DRM tiler utilization is not exposed".to_string()),
+                memory_allocated: FieldState::Unavailable("DRM allocated memory is not exposed".to_string()),
                 memory_used: used.map(FieldState::Value).unwrap_or_else(|| {
                     FieldState::Unavailable("mem_info_vram_used is not exposed".to_string())
                 }),
                 memory_total: total.map(FieldState::Value).unwrap_or_else(|| {
                     FieldState::Unavailable("mem_info_vram_total is not exposed".to_string())
                 }),
+                power_watts: FieldState::Unavailable("DRM GPU power is not exposed".to_string()),
+                temperature_c: FieldState::Unavailable("DRM GPU temperature is not exposed".to_string()),
             });
         }
         sources.push(SourceStatus {
@@ -2182,9 +2399,15 @@ impl GpuSource for LinuxGpuSource {
                         adapters.push(GpuRecord {
                             name,
                             adapter: format!("nvml:{index}"),
+                            cores: None,
                             utilization_percent: util,
+                            renderer_percent: FieldState::Unavailable("NVML renderer utilization is not exposed".to_string()),
+                            tiler_percent: FieldState::Unavailable("NVML tiler utilization is not exposed".to_string()),
+                            memory_allocated: FieldState::Unavailable("NVML allocated memory is not exposed".to_string()),
                             memory_used: memory.as_ref().map(|m| FieldState::Value(m.used)).unwrap_or_else(|| FieldState::Unavailable("NVML memory info failed".to_string())),
                             memory_total: memory.as_ref().map(|m| FieldState::Value(m.total)).unwrap_or_else(|| FieldState::Unavailable("NVML memory info failed".to_string())),
+                            power_watts: FieldState::Unavailable("NVML power is not sampled".to_string()),
+                            temperature_c: FieldState::Unavailable("NVML temperature is not sampled".to_string()),
                         });
                     }
                     sources.push(SourceStatus {
@@ -2289,19 +2512,29 @@ fn read_hwmon(
                 let record_name = format!("{chip}/{stem}");
                 if let Some(value) = value {
                     sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                         name: record_name.clone(),
                         value: FieldState::Value(value * scale),
                         unit: unit.to_string(),
                         source: "hwmon".to_string(),
+                        min: None,
+                        max: None,
+                        acquired_at: Some(Instant::now()),
                     });
                     children.push(record_name);
                     count += 1;
                 } else {
                     sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                         name: record_name,
                         value: FieldState::Unavailable("sysfs value is unreadable".to_string()),
                         unit: unit.to_string(),
                         source: "hwmon".to_string(),
+                        min: None,
+                        max: None,
+                        acquired_at: Some(Instant::now()),
                     });
                 }
                 let _ = label;
@@ -2351,18 +2584,28 @@ fn read_thermal(sensors: &mut Vec<SensorRecord>, sources: &mut Vec<SourceStatus>
         match read_sys_f64(&base.join("temp")) {
             Some(value) => {
                 sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                     name: format!("thermal/{zone}"),
                     value: FieldState::Value(value / 1000.0),
                     unit: "C".to_string(),
                     source: "thermal".to_string(),
+                    min: None,
+                    max: None,
+                    acquired_at: Some(Instant::now()),
                 });
                 count += 1;
             }
             None => sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                 name: format!("thermal/{zone}"),
                 value: FieldState::Unavailable("thermal temp is unreadable".to_string()),
                 unit: "C".to_string(),
                 source: "thermal".to_string(),
+                min: None,
+                max: None,
+                acquired_at: Some(Instant::now()),
             }),
         }
     }
@@ -2390,19 +2633,29 @@ fn read_cpufreq(sensors: &mut Vec<SensorRecord>, sources: &mut Vec<SourceStatus>
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(freq) = read_sys_f64(&base.join("scaling_cur_freq")) {
             sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                 name: format!("cpufreq/{name}"),
                 value: FieldState::Value(freq / 1000.0),
                 unit: "MHz".to_string(),
                 source: "cpufreq".to_string(),
+                min: None,
+                max: None,
+                acquired_at: Some(Instant::now()),
             });
             count += 1;
         }
         if let Some(freq) = read_sys_f64(&base.join("scaling_max_freq")) {
             sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                 name: format!("cpufreq/{name}/max"),
                 value: FieldState::Value(freq / 1000.0),
                 unit: "MHz".to_string(),
                 source: "cpufreq".to_string(),
+                min: None,
+                max: None,
+                acquired_at: Some(Instant::now()),
             });
         }
     }
@@ -2432,10 +2685,15 @@ fn read_pressure(sensors: &mut Vec<SensorRecord>, sources: &mut Vec<SourceStatus
                 .and_then(|v| v.parse::<f64>().ok());
             if let Some(value) = avg10 {
                 sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                     name: format!("psi/{name}/{kind}"),
                     value: FieldState::Value(value),
                     unit: "%".to_string(),
                     source: "psi".to_string(),
+                    min: None,
+                    max: None,
+                    acquired_at: Some(Instant::now()),
                 });
                 count += 1;
             }
@@ -2490,10 +2748,15 @@ fn read_powercap(
         for (file, unit) in [("energy_uj", "uJ"), ("power_uw", "uW"), ("constraint_0_power_limit_uw", "uW")] {
             if let Some(value) = read_sys_f64(&base.join(file)) {
                 sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                     name: format!("powercap/{name}/{file}"),
                     value: FieldState::Value(value),
                     unit: unit.to_string(),
                     source: "powercap".to_string(),
+                    min: None,
+                    max: None,
+                    acquired_at: Some(Instant::now()),
                 });
                 raw.push(SourceKeyValue {
                     source: "powercap".to_string(),
@@ -2535,10 +2798,15 @@ fn read_power_supply(sensors: &mut Vec<SensorRecord>, sources: &mut Vec<SourceSt
         ] {
             if let Some(value) = read_sys_f64(&base.join(file)) {
                 sensors.push(SensorRecord {
+            key: None,
+            category: "sensor".to_string(),
                     name: format!("power_supply/{name}/{file}"),
                     value: FieldState::Value(value * scale),
                     unit: unit.to_string(),
                     source: "power_supply".to_string(),
+                    min: None,
+                    max: None,
+                    acquired_at: Some(Instant::now()),
                 });
                 count += 1;
             }

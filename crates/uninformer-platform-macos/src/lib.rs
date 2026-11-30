@@ -716,7 +716,7 @@ impl Platform for MacPlatform {
     }
 
     fn gpu_source(&self) -> Box<dyn GpuSource> {
-        Box::new(MacGpuSource)
+        Box::new(MacGpuSource::new())
     }
 
     fn sensor_source(&self) -> Box<dyn SensorSource> {
@@ -3776,10 +3776,55 @@ fn c_char_array<const N: usize>(value: &[libc::c_char; N]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-struct MacGpuSource;
+struct MacGpuSource {
+    smc: Option<smc::Smc>,
+    temperature_keys: Vec<String>,
+    ioreport: ioreport::IoReportSampler,
+}
+
+impl MacGpuSource {
+    fn new() -> Self {
+        let mut smc = smc::Smc::open().ok();
+        let temperature_keys = smc
+            .as_mut()
+            .and_then(|smc| smc.keys().ok().map(|keys| {
+                keys.iter()
+                    .filter(|key| key.starts_with("Tg"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }))
+            .unwrap_or_default();
+        Self {
+            smc,
+            temperature_keys,
+            ioreport: ioreport::IoReportSampler::new(),
+        }
+    }
+
+    fn temperature(&mut self) -> Option<f32> {
+        let smc = self.smc.as_mut()?;
+        let mut hottest: Option<f64> = None;
+        for key in &self.temperature_keys {
+            if let Ok(value) = smc.read_number(key) {
+                if (0.0..=130.0).contains(&value) {
+                    hottest = Some(hottest.map_or(value, |current| current.max(value)));
+                }
+            }
+        }
+        hottest.map(|value| value as f32)
+    }
+}
+
+impl Default for MacGpuSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl GpuSource for MacGpuSource {
     fn sample(&mut self) -> GpuSnapshot {
+        let report = self.ioreport.sample();
+        let temperature = self.temperature();
         match iokit::gpu_stats() {
             Some(gpu) => GpuSnapshot {
                 generation: 0,
@@ -3811,12 +3856,21 @@ impl GpuSource for MacGpuSource {
                     memory_total: FieldState::Unavailable(
                         "Unified memory has no separate GPU total".to_string(),
                     ),
-                    power_watts: FieldState::Unavailable(
-                        "GPU power is reported by the Sensor source (IOReport GPU Energy)".to_string(),
-                    ),
-                    temperature_c: FieldState::Unavailable(
-                        "GPU temperature is reported by the Sensor source when SMC exposes Tg*".to_string(),
-                    ),
+                    power_watts: report
+                        .gpu_watts
+                        .map(|value| FieldState::Value(value as f32))
+                        .unwrap_or_else(|| {
+                            FieldState::Unavailable(
+                                "IOReport GPU Energy is not available".to_string(),
+                            )
+                        }),
+                    temperature_c: temperature
+                        .map(FieldState::Value)
+                        .unwrap_or_else(|| {
+                            FieldState::Unavailable(
+                                "SMC does not expose a Tg* GPU temperature on this host".to_string(),
+                            )
+                        }),
                 }],
                 sources: vec![
                     source_status(
@@ -4382,7 +4436,7 @@ impl SensorSource for MacSensorSource {
         sources.push(source_status(
             "ioreport-cpu-energy",
             "IOReport CPU/ANE/DRAM Energy",
-            SourceState::Denied,
+            SourceState::Unsupported,
             "CPU/ANE/DRAM Energy Model channels return zero for non-Apple processes on macOS 27",
         ));
         sources.push(source_status(
@@ -4394,7 +4448,7 @@ impl SensorSource for MacSensorSource {
         sources.push(source_status(
             "iohid",
             "IOHID thermal services",
-            SourceState::Denied,
+            SourceState::Unsupported,
             "IOHIDEventSystemClient thermal keys are not implemented; SMC and IOReport values are shown instead",
         ));
         if let Some(ane) = &ane {
@@ -4800,6 +4854,8 @@ mod live_monitoring_tests {
     #[ignore = "requires live AppleSMC/IOReport access"]
     fn live_sensor_source_reports_real_values() {
         let mut source = MacSensorSource::new();
+        let _ = source.sample();
+        std::thread::sleep(std::time::Duration::from_millis(1200));
         let snapshot = source.sample();
         assert!(
             snapshot.sensors.iter().any(|sensor| sensor.category == "temperature"

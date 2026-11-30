@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use uninformer_model::{
-    CapabilitySet, DiskSnapshot, GpuSnapshot, HistoryData, NetworkSnapshot, ProcessDetails,
-    ProcessKey, ProcessTable, SensorSnapshot, ServiceSnapshot, SystemSnapshot,
+    CapabilitySet, DiskSnapshot, GpuSnapshot, HistoryData, NetworkSnapshot, NpuSnapshot,
+    ProcessDetails, ProcessKey, ProcessTable, SensorSnapshot, ServiceSnapshot, SystemSnapshot,
 };
 use uninformer_platform::Platform;
 
@@ -37,6 +37,7 @@ pub enum Domain {
     Services,
     Disks,
     Gpus,
+    Npus,
     Sensors,
     Details,
 }
@@ -75,6 +76,7 @@ pub struct Stores {
     pub services: ArcSwap<ServiceSnapshot>,
     pub disks: ArcSwap<DiskSnapshot>,
     pub gpus: ArcSwap<GpuSnapshot>,
+    pub npus: ArcSwap<NpuSnapshot>,
     pub sensors: ArcSwap<SensorSnapshot>,
     pub details: ArcSwap<ProcessDetails>,
     pub detail_request: ArcSwap<Option<ProcessKey>>,
@@ -94,6 +96,7 @@ impl Stores {
             services: ArcSwap::from_pointee(ServiceSnapshot::default()),
             disks: ArcSwap::from_pointee(DiskSnapshot::default()),
             gpus: ArcSwap::from_pointee(GpuSnapshot::default()),
+            npus: ArcSwap::from_pointee(NpuSnapshot::default()),
             sensors: ArcSwap::from_pointee(SensorSnapshot::default()),
             details: ArcSwap::from_pointee(ProcessDetails::default()),
             detail_request: ArcSwap::from_pointee(None),
@@ -293,6 +296,21 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             |value: &mut GpuSnapshot| value.generation = value.generation.wrapping_add(1),
             stores.clone(),
             Domain::Gpus,
+        );
+    }
+    {
+        let mut source = platform.npu_source();
+        let store_stores = stores.clone();
+        spawn_snapshot_thread(
+            &mut threads,
+            &stop,
+            "uninformer-npu-sampler",
+            Duration::from_secs(2),
+            move || source.sample(),
+            move |value| store_stores.npus.store(Arc::new(value)),
+            |value: &mut NpuSnapshot| value.generation = value.generation.wrapping_add(1),
+            stores.clone(),
+            Domain::Npus,
         );
     }
     {

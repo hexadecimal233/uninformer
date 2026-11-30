@@ -4526,6 +4526,12 @@ impl Shell {
                 );
                 content = content.child(
                     div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("No NPU process column: macOS and Linux expose no per-task NPU counter. NPU appears in Statistics only when a device is present."),
+                );
+                content = content.child(
+                    div()
                         .flex()
                         .flex_row()
                         .gap_2()
@@ -4613,6 +4619,17 @@ impl Shell {
                                 })),
                         )
                         .child("Show one graph per CPU (CPU section)"),
+                );
+                let npu_devices = self.stores.npus.load_full().devices.len();
+                content = content.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(if npu_devices == 0 {
+                            "NPU devices: 0 (the NPU section is hidden)".to_string()
+                        } else {
+                            format!("NPU devices: {npu_devices} (shown because an accelerator is present)")
+                        }),
                 );
                 content = content.child(
                     Button::new("settings-reset-statistics")
@@ -7480,12 +7497,27 @@ fn monitor_items(view: &mut MonitorView, cx: &App) -> Vec<StatsItem> {
             stacked: false,
             details: vec![
                 ("Adapter".into(), adapter.adapter.clone()),
+                ("Cores".into(), adapter.cores.map(|cores| cores.to_string()).unwrap_or_else(|| "Unavailable".to_string())),
                 ("Utilization".into(), match adapter.utilization_percent.value() {
                     Some(value) => format!("{value:.1}%"),
                     None => field_or_reason(&adapter.utilization_percent),
                 }),
-                ("Memory used".into(), format_byte_field(&adapter.memory_used)),
+                ("Renderer utilization".into(), match adapter.renderer_percent.value() {
+                    Some(value) => format!("{value:.1}%"),
+                    None => field_or_reason(&adapter.renderer_percent),
+                }),
+                ("Tiler utilization".into(), match adapter.tiler_percent.value() {
+                    Some(value) => format!("{value:.1}%"),
+                    None => field_or_reason(&adapter.tiler_percent),
+                }),
+                ("Memory in use".into(), format_byte_field(&adapter.memory_used)),
+                ("Memory allocated".into(), format_byte_field(&adapter.memory_allocated)),
                 ("Memory total".into(), format_byte_field(&adapter.memory_total)),
+                ("Power".into(), match adapter.power_watts.value() {
+                    Some(value) => format!("{value:.2} W"),
+                    None => field_or_reason(&adapter.power_watts),
+                }),
+                ("Temperature".into(), format_temp_field(&adapter.temperature_c)),
             ],
             unavailable: None,
         });

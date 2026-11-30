@@ -8,8 +8,8 @@
 use std::time::Instant;
 
 use uninformer_model::{
-    CapabilitySet, DiskSnapshot, GpuSnapshot, NetworkSnapshot, ProcessAction, ProcessDetails,
-    ProcessRecord, SensorSnapshot, ServiceSnapshot, SystemSample,
+    CapabilitySet, DiskSnapshot, GpuSnapshot, NetworkSnapshot, NpuSnapshot, ProcessAction,
+    ProcessDetails, ProcessRecord, SensorSnapshot, ServiceSnapshot, SystemSample,
 };
 
 pub trait ProcessSource: Send + 'static {
@@ -38,6 +38,10 @@ pub trait GpuSource: Send + 'static {
 
 pub trait SensorSource: Send + 'static {
     fn sample(&mut self) -> SensorSnapshot;
+}
+
+pub trait NpuSource: Send + 'static {
+    fn sample(&mut self) -> NpuSnapshot;
 }
 
 pub trait Platform: Send + Sync + 'static {
@@ -81,6 +85,10 @@ pub trait Platform: Send + Sync + 'static {
 
     fn sensor_source(&self) -> Box<dyn SensorSource> {
         Box::new(EmptySensorSource)
+    }
+
+    fn npu_source(&self) -> Box<dyn NpuSource> {
+        Box::new(EmptyNpuSource)
     }
 }
 
@@ -140,6 +148,18 @@ impl GpuSource for EmptyGpuSource {
         GpuSnapshot {
             unavailable: Some("GPU enumeration is not implemented on this platform".into()),
             ..GpuSnapshot::default()
+        }
+    }
+}
+
+pub struct EmptyNpuSource;
+
+impl NpuSource for EmptyNpuSource {
+    fn sample(&mut self) -> NpuSnapshot {
+        NpuSnapshot {
+            sampled_at: Some(Instant::now()),
+            unavailable: Some("NPU sampling is not implemented on this platform".to_string()),
+            ..NpuSnapshot::default()
         }
     }
 }
