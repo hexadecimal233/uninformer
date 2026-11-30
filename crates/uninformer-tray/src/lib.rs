@@ -311,7 +311,7 @@ mod platform {
                 let metric = item.metric;
                 let mode = item.mode;
                 let key = metric.key();
-                let open = MenuItem::with_id(format!("{key}:open"), "Open Unix Informer", true, None);
+                let open = MenuItem::with_id(format!("{key}:open"), "Open Uninformer", true, None);
                 let processes = MenuItem::with_id(format!("{key}:processes"), "Processes", true, None);
                 let monitor = MenuItem::with_id(format!("{key}:monitor"), "System Monitor", true, None);
                 let status_item = MenuItem::with_id(
@@ -342,7 +342,7 @@ mod platform {
                 .ok()?;
                 let rules = MenuItem::with_id(format!("{key}:rules"), "Highlight rules", true, None);
                 let settings = MenuItem::with_id(format!("{key}:settings"), "Settings", true, None);
-                let quit = MenuItem::with_id(format!("{key}:quit"), "Quit Unix Informer", true, None);
+                let quit = MenuItem::with_id(format!("{key}:quit"), "Quit Uninformer", true, None);
                 let menu = Menu::new();
                 menu.append(&open).ok()?;
                 menu.append(&processes).ok()?;
@@ -361,7 +361,7 @@ mod platform {
                 let icon = tray_icon::TrayIconBuilder::new()
                     .with_icon(blank)
                     .with_title(format!("{} --", metric.label()))
-                    .with_tooltip(format!("Unix Informer · {}", metric.label()))
+                    .with_tooltip(format!("Uninformer {}", metric.label()))
                     .with_menu(Box::new(menu))
                     .with_menu_on_left_click(true)
                     .build()
@@ -646,7 +646,7 @@ mod platform {
                 ..Default::default()
             };
             vec![
-                item("Open Unix Informer", TrayCommand::OpenMain),
+                item("Open Uninformer", TrayCommand::OpenMain),
                 item("Processes", TrayCommand::OpenProcesses),
                 item("System Monitor", TrayCommand::OpenMonitor),
                 MenuItem::Separator,
@@ -657,7 +657,7 @@ mod platform {
                 item("Highlight rules", TrayCommand::OpenRules),
                 item("Settings", TrayCommand::OpenSettings),
                 MenuItem::Separator,
-                item("Quit Unix Informer", TrayCommand::Quit),
+                item("Quit Uninformer", TrayCommand::Quit),
             ]
         }
 
