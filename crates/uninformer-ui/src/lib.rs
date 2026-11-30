@@ -944,20 +944,17 @@ impl Shell {
         });
 
         let active = window.is_window_active();
-        uninformer_sampler::set_interval_ms(if active {
-            initial_settings.refresh_ms
-        } else {
-            initial_settings.refresh_ms.max(INACTIVE_REFRESH_MS)
-        });
+        uninformer_sampler::set_interval_ms(initial_settings.refresh_ms);
+        uninformer_sampler::set_inactive(!active);
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             if this.window_active {
+                uninformer_sampler::set_inactive(false);
                 uninformer_sampler::set_interval_ms(load_settings().refresh_ms);
                 cx.notify();
             } else {
-                uninformer_sampler::set_interval_ms(
-                    load_settings().refresh_ms.max(INACTIVE_REFRESH_MS),
-                );
+                uninformer_sampler::set_inactive(true);
+                uninformer_sampler::set_interval_ms(load_settings().refresh_ms);
                 window.focus(&this.focus_handle, cx);
             }
         });
@@ -2800,15 +2797,21 @@ fn build_services_page(shell: &Shell) -> PageData {
             depth: 0,
             has_children: false,
             collapsed: false,
-            cells: vec![
-                UiCell::text(service.label.clone(), Tone::Normal),
-                UiCell::text(service.state.clone(), if service.state == "running" { Tone::Success } else { Tone::Muted }),
-                UiCell::text(service.pid.map(|pid| pid.to_string()).unwrap_or_else(|| "Not running".to_string()), Tone::Muted),
-                UiCell::text(service.service_type.clone(), Tone::Muted),
-                UiCell::text(service.domain.clone(), Tone::Muted),
-                UiCell::state(&service.path, Tone::Muted),
-                UiCell::state(&service.description, Tone::Muted),
-            ],
+            cells: {
+                let values = service.display_columns();
+                vec![
+                    UiCell::text(values[0].clone(), Tone::Normal),
+                    UiCell::text(
+                        values[1].clone(),
+                        if values[1] == "running" { Tone::Success } else { Tone::Muted },
+                    ),
+                    UiCell::text(values[2].clone(), Tone::Muted),
+                    UiCell::text(values[3].clone(), Tone::Muted),
+                    UiCell::text(values[4].clone(), Tone::Muted),
+                    UiCell::text(values[5].clone(), Tone::Muted),
+                    UiCell::text(values[6].clone(), Tone::Muted),
+                ]
+            },
             tone: None,
         });
     }

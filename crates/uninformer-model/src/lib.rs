@@ -616,6 +616,30 @@ pub struct ServiceRecord {
     pub description: FieldState<String>,
 }
 
+impl ServiceRecord {
+    /// Exact visible-column order: Label, State, PID, Type, Domain, Path,
+    /// Description. A loaded service has no PID; never put state text here.
+    pub fn display_columns(&self) -> [String; 7] {
+        [
+            self.label.clone(),
+            self.state.clone(),
+            self.pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            self.service_type.clone(),
+            self.domain.clone(),
+            self.path
+                .value()
+                .cloned()
+                .unwrap_or_else(|| "Unavailable".to_string()),
+            self.description
+                .value()
+                .cloned()
+                .unwrap_or_else(|| "Unavailable".to_string()),
+        ]
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ServiceSnapshot {
     pub generation: u64,
@@ -1059,6 +1083,44 @@ mod time_format_tests {
             format_civil_datetime(2027, 1, 2, 0, 0, 9),
             "2027-01-02 00:00:09"
         );
+    }
+}
+
+#[cfg(test)]
+mod service_columns_tests {
+    use super::{FieldState, ServiceRecord};
+
+    #[test]
+    fn service_columns_match_header_order_and_values() {
+        let record = ServiceRecord {
+            label: "com.example.agent".into(),
+            pid: Some(4321),
+            state: "running".into(),
+            domain: "user".into(),
+            service_type: "LaunchAgent".into(),
+            path: FieldState::Value("/Library/LaunchAgents/com.example.agent.plist".into()),
+            description: FieldState::Value("Example agent".into()),
+        };
+        assert_eq!(
+            record.display_columns(),
+            [
+                "com.example.agent",
+                "running",
+                "4321",
+                "LaunchAgent",
+                "user",
+                "/Library/LaunchAgents/com.example.agent.plist",
+                "Example agent",
+            ]
+            .map(String::from)
+        );
+
+        let mut loaded = record.clone();
+        loaded.pid = None;
+        loaded.state = "loaded".into();
+        let cells = loaded.display_columns();
+        assert_eq!(cells[1], "loaded");
+        assert_eq!(cells[2], "—");
     }
 }
 

@@ -777,6 +777,7 @@ pub struct MacProcessSource {
     signature_cache: Arc<Mutex<HashMap<String, FieldState<SignatureInfo>>>>,
     signature_tx: mpsc::Sender<String>,
     signature_pending: HashSet<String>,
+    signature_completed: Arc<std::sync::atomic::AtomicUsize>,
     users: HashMap<u32, String>,
     host_cpu_type: i32,
     launchd_labels: HashMap<u32, String>,
@@ -799,12 +800,15 @@ impl MacProcessSource {
             Arc::new(Mutex::new(HashMap::new()));
         let (signature_tx, signature_rx) = mpsc::channel::<String>();
         let worker_cache = signature_cache.clone();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_completed = completed.clone();
         thread::Builder::new()
             .name("uninformer-signature-checker".into())
             .spawn(move || {
                 for path in signature_rx {
                     let value = signature_for_path(&path);
                     worker_cache.lock().unwrap().insert(path, value);
+                    worker_completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             })
             .expect("spawn signature checker");
@@ -813,6 +817,7 @@ impl MacProcessSource {
             signature_cache,
             signature_tx,
             signature_pending: HashSet::new(),
+            signature_completed: completed,
             users: HashMap::new(),
             host_cpu_type: sysctl_i32(b"hw.cputype").unwrap_or(0),
             launchd_labels: HashMap::new(),
@@ -857,7 +862,11 @@ impl MacProcessSource {
         if let Some(cached) = self.signature_cache.lock().unwrap().get(path) {
             return cached.clone();
         }
-        if self.signature_pending.insert(path.to_string()) {
+        let completed = self
+            .signature_completed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let outstanding = self.signature_pending.len().saturating_sub(completed);
+        if outstanding < 16 && self.signature_pending.insert(path.to_string()) {
             let _ = self.signature_tx.send(path.to_string());
         }
         FieldState::Unavailable("Signature check in progress".to_string())

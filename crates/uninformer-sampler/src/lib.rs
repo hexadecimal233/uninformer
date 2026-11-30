@@ -35,11 +35,25 @@ pub trait HelperOps: Send + Sync {
     fn launchd_action(&self, action: &str, label: &str) -> Result<i32, String>;
 }
 
-static INTERVAL_MS: AtomicU64 = AtomicU64::new(1000);
+static INTERVAL_MS: AtomicU64 = AtomicU64::new(3000);
+static INACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const INACTIVE_CADENCE: Duration = Duration::from_secs(10);
 static HISTORY_CAPACITY: AtomicU64 = AtomicU64::new(3600);
 
 pub fn set_interval_ms(ms: u64) {
     INTERVAL_MS.store(ms.clamp(250, 60_000), Ordering::Relaxed);
+}
+
+pub fn set_inactive(inactive: bool) {
+    INACTIVE.store(inactive, Ordering::Relaxed);
+}
+
+fn effective_interval_for(base: Duration, inactive: bool) -> Duration {
+    if inactive { base.max(INACTIVE_CADENCE) } else { base }
+}
+
+fn effective_interval(base: Duration) -> Duration {
+    effective_interval_for(base, INACTIVE.load(Ordering::Relaxed))
 }
 
 pub fn set_history_capacity(samples: u64) {
@@ -322,7 +336,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         generation,
                         at: Instant::now(),
                     });
-                    sleep_remaining(started, interval());
+                    sleep_remaining(started, effective_interval(interval()));
                 }
             })
             .expect("spawn process sampler"),
@@ -443,7 +457,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
                         generation,
                         at: Instant::now(),
                     });
-                    sleep_remaining(started, interval());
+                    sleep_remaining(started, effective_interval(Duration::from_secs(1)));
                 }
             })
             .expect("spawn system sampler"),
@@ -471,7 +485,7 @@ pub fn start(platform: Box<dyn Platform>) -> SamplerHandle {
             &mut threads,
             &stop,
             "uninformer-service-sampler",
-            Duration::from_secs(5),
+            Duration::from_secs(10),
             move || source.sample(),
             move |value| store_stores.services.store(Arc::new(value)),
             |value: &mut ServiceSnapshot| value.generation = value.generation.wrapping_add(1),
@@ -624,7 +638,7 @@ fn spawn_snapshot_thread<T, Sample, Store, Bump>(
                         generation: 0,
                         at: Instant::now(),
                     });
-                    sleep_remaining(started, interval);
+                    sleep_remaining(started, effective_interval(interval));
                 }
             })
             .expect("spawn snapshot sampler"),
@@ -749,5 +763,27 @@ mod helper_fallback_tests {
         let mut snapshot = DiskSnapshot { disks: vec![disk.clone()], ..DiskSnapshot::default() };
         fill_disk_smart(&mut snapshot, None);
         assert!(matches!(snapshot.disks[0].smart, FieldState::Value(_)));
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::{effective_interval_for, INACTIVE_CADENCE};
+    use std::time::Duration;
+
+    #[test]
+    fn independent_domain_cadences_are_preserved_active() {
+        assert_eq!(effective_interval_for(Duration::from_secs(1), false), Duration::from_secs(1));
+        assert_eq!(effective_interval_for(Duration::from_secs(2), false), Duration::from_secs(2));
+        assert_eq!(effective_interval_for(Duration::from_secs(3), false), Duration::from_secs(3));
+        assert_eq!(effective_interval_for(Duration::from_secs(4), false), Duration::from_secs(4));
+        assert_eq!(effective_interval_for(Duration::from_secs(5), false), Duration::from_secs(5));
+        assert_eq!(effective_interval_for(Duration::from_secs(10), false), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn inactive_slows_every_domain_without_changing_user_value() {
+        assert_eq!(effective_interval_for(Duration::from_secs(1), true), INACTIVE_CADENCE);
+        assert_eq!(effective_interval_for(Duration::from_secs(3), true), INACTIVE_CADENCE);
     }
 }
